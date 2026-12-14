@@ -1,0 +1,68 @@
+def create_tables(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS cash_accounts(
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('cash','bank')),
+        name TEXT NOT NULL COLLATE NOCASE, opening_balance INTEGER, UNIQUE(kind,name));
+    CREATE UNIQUE INDEX IF NOT EXISTS single_cash_drawer ON cash_accounts(kind) WHERE kind='cash';
+    CREATE TABLE IF NOT EXISTS cash_transfers(
+        id INTEGER PRIMARY KEY, from_id INTEGER NOT NULL REFERENCES cash_accounts(id),
+        to_id INTEGER NOT NULL REFERENCES cash_accounts(id), amount INTEGER NOT NULL CHECK(amount>0),
+        description TEXT NOT NULL, created TEXT NOT NULL, CHECK(from_id<>to_id));
+    CREATE TABLE IF NOT EXISTS cash_movements(
+        id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES cash_accounts(id),
+        entry_id INTEGER UNIQUE REFERENCES ledger(id), transfer_id INTEGER REFERENCES cash_transfers(id),
+        amount INTEGER NOT NULL, CHECK((entry_id IS NOT NULL) <> (transfer_id IS NOT NULL)));
+    CREATE INDEX IF NOT EXISTS cash_movements_account ON cash_movements(account_id);
+    """)
+
+
+def migrate(db):
+    if db.execute("SELECT 1 FROM settings WHERE key='cash_tracking'").fetchone():
+        return
+    for table in ("ledger","orders","settlements"):
+        db.execute(f"ALTER TABLE {table} ADD COLUMN cash_account_id INTEGER REFERENCES cash_accounts(id)")
+    db.execute("ALTER TABLE ledger ADD COLUMN payment_method TEXT")
+    db.execute("INSERT INTO cash_accounts(kind,name) VALUES ('cash','Cash drawer')")
+    db.execute("INSERT INTO settings VALUES ('cash_tracking')")
+
+
+def choices(db):
+    return [dict(row) for row in db.execute("SELECT id,name FROM cash_accounts WHERE kind='bank' ORDER BY name")]
+
+
+def balances(db):
+    return [dict(row) for row in db.execute("""
+        SELECT a.id,a.kind,a.name,a.opening_balance,COALESCE(SUM(m.amount),0) movement,
+               a.opening_balance+COALESCE(SUM(m.amount),0) balance
+        FROM cash_accounts a LEFT JOIN cash_movements m ON m.account_id=a.id GROUP BY a.id
+        ORDER BY a.kind DESC,a.name
+    """)]
+
+
+def destination(db, method, bank_id=None):
+    if method == "Cash":
+        if bank_id is not None:
+            raise ValueError("Clear the bank selection for a cash payment.")
+        return db.execute("SELECT id FROM cash_accounts WHERE kind='cash'").fetchone()[0]
+    if method == "Bank transfer":
+        bank = db.execute("SELECT id FROM cash_accounts WHERE kind='bank' AND id=?", (bank_id,)).fetchone()
+        if bank is None:
+            raise ValueError("Choose the bank used for this transfer.")
+        return bank["id"]
+    if bank_id is not None:
+        raise ValueError("Choose Bank transfer to use a bank account.")
+    return None
+
+
+def record_entry(db, entry_id, account_id, signed_amount):
+    if account_id is not None:
+        db.execute("INSERT INTO cash_movements(account_id,entry_id,amount) VALUES (?,?,?)",
+                   (account_id,entry_id,signed_amount))
+
+
+def transfer(db, source, destination, amount, description, stamp):
+    identifier = db.execute("""INSERT INTO cash_transfers(from_id,to_id,amount,description,created)
+                            VALUES (?,?,?,?,?)""", (source,destination,amount,description,stamp)).lastrowid
+    db.executemany("INSERT INTO cash_movements(account_id,transfer_id,amount) VALUES (?,?,?)",
+                   ((source,identifier,-amount),(destination,identifier,amount)))
+    return identifier

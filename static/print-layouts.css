@@ -1,0 +1,60 @@
+/* Shared invoice and ledger layouts for preview and live printing. */
+.paper h2,.paper h3,.paper p,.paper dl,.paper dd {margin:0}
+.paper h2,.paper h3 {font-family:inherit;letter-spacing:normal}
+.paper {box-sizing:border-box}
+.paper *, .paper *::before, .paper *::after {box-sizing:border-box}
+.paper{background:white;color:#1d1b24;width:var(--paper-width);min-height:var(--paper-height);box-shadow:0 4px 14px #24193925;zoom:var(--zoom,1);font:10pt var(--print-font,system-ui,sans-serif)}
+.paper.thermal{padding:4mm;font-size:8pt;line-height:1.3}
+.paper.narrow{padding:3mm;font-size:7.5pt}
+.printed-logo{display:block;width:auto;height:auto;max-width:24mm;max-height:15mm;object-fit:contain;margin-bottom:1.1mm}
+.sale-header .printed-logo{margin-inline:auto;max-width:20mm;max-height:13mm}
+.sale-header{text-align:center;padding-bottom:2.2mm}
+.sale-header h2{font-size:1.35em;line-height:1.1;margin-bottom:.65mm;overflow-wrap:anywhere}
+.sale-header p{font-size:.91em}
+.sale-title{text-align:center;border-block:1px dashed var(--print-accent);color:var(--print-accent);padding:1.15mm 0;font-weight:750;letter-spacing:.075em;font-size:.95em}
+.sale-meta{display:grid;grid-template-columns:1fr auto;gap:.7mm 1mm;margin:2mm 0;font-size:.93em}
+.sale-meta dd{text-align:right;overflow-wrap:anywhere}
+.thermal table{border-collapse:collapse;width:100%;text-align:left;font-size:inherit}
+.paper.thermal th,.paper.thermal td{padding:.9mm 0;vertical-align:top;border:0;color:inherit;background:transparent}
+.thermal thead{border-block:1px dashed #6d6a72}
+.paper.thermal td+td,.paper.thermal th+th{text-align:right;white-space:nowrap;padding-left:.6mm}
+.thermal .item-unit{display:block;color:#44424a;font-size:.9em;font-weight:400}
+.thermal .compact-items{list-style:none;padding:0;margin:0;border-top:1px dashed #6d6a72}
+.compact-items li{padding:1.1mm 0;border-bottom:1px solid #e5e3e8}
+.compact-items li div{display:flex;justify-content:space-between;gap:1mm}
+.sale-total{border-block:1px dashed #5b5961;margin-top:2mm;padding:1.3mm 0}
+.sale-total div{display:flex;justify-content:space-between;gap:2mm}
+.sale-total .grand{font-size:1.08em;font-weight:800;margin-top:.5mm}
+.sale-payment{margin-top:1.7mm;display:grid;gap:.6mm}
+.sale-footer{border-top:1px dashed #5b5961;padding-top:1.4mm;margin-top:2mm;text-align:center;font-size:.9em}
+.paper.ledger{padding:14mm}
+.paper.ledger.a5{padding:9mm;font-size:8.2pt}
+.ledger-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:4mm;border-bottom:2px solid var(--print-accent);padding-bottom:4mm}
+.ledger-heading .shop-name{font-size:1.4em;font-weight:800;line-height:1.1;margin-bottom:1mm;overflow-wrap:anywhere}
+.ledger-heading>div:first-child{min-width:0}
+.ledger-heading p{font-size:.91em;color:#504b56;line-height:1.45}
+.ledger-heading h2{font-size:1.55em;text-align:right;line-height:1.05;letter-spacing:-.03em;margin-bottom:1mm;color:var(--print-accent)}
+.ledger-heading div:last-child{text-align:right}
+.ledger-meta{display:grid;grid-template-columns:1fr auto;gap:3mm;border-bottom:1px solid #d4d1d9;padding:3.5mm 0}
+.ledger-meta h3{font-size:1em;margin-bottom:1mm}
+.ledger-meta p{font-size:.9em;line-height:1.4}
+.ledger-balance{text-align:right}
+.ledger-balance strong{font-size:1.5em;font-weight:800}
+.ledger-table{border-collapse:collapse;width:100%;margin-top:3.5mm;table-layout:fixed;font-size:.93em}
+.paper .ledger-table th,.paper .ledger-table td{text-align:left;padding:2mm 1.3mm;border-bottom:1px solid #e5e2e8;vertical-align:top;overflow-wrap:anywhere;color:inherit}
+.paper .ledger-table th{border-block:1px solid #bdb8c5;background:#f3f1f6;font-weight:750}
+.ledger-table th.money,.ledger-table td.money{text-align:right;white-space:nowrap}
+.ledger-table small{display:block;margin-top:.6mm;font-size:.85em;color:#585361}
+.ledger-table tfoot{font-weight:800}
+.paper .ledger-table tfoot td{border-top:2px solid #2d2837}
+.ledger-footer{padding-top:4mm;color:#585361;font-size:.88em}
+.ledger-footer p+p{margin-top:1.4mm}
+.sale-footer p,.ledger-footer p{white-space:pre-line;overflow-wrap:anywhere}
+.paper .print-promotion{margin-top:1.2mm;color:var(--print-accent);font-weight:700}
+
+@media print {
+  .paper {-webkit-print-color-adjust:exact;print-color-adjust:exact;box-shadow:none;zoom:1!important;min-height:0}
+  .paper thead {display:table-header-group}
+  .paper .ledger-table tfoot {display:table-row-group}
+  .paper tr,.paper li {break-inside:avoid}
+}

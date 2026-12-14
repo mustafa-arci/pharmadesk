@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Print templates · Pharmadesk</title>
+<link rel="stylesheet" href="/print-layouts.css">
+<style>
+:root{font-family:system-ui,sans-serif;color:#251d37;background:#f7f5fb;--ink:#1d1b24;--violet:#6840c8;--muted:#655d76;--line:#e8e2f1}
+*{box-sizing:border-box}
+body{margin:0;min-width:300px}
+h1,h2,h3,p,dl,dd{margin:0}
+button,a{font:inherit}
+button{cursor:pointer}
+button:focus-visible,a:focus-visible{outline:2px solid #8057e5;outline-offset:3px}
+.screen-head{background:#201733;color:white}
+.screen-inner{max-width:1180px;margin:auto;padding:22px 26px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brand{display:flex;align-items:center;gap:9px;font-weight:750}
+.brand-mark{display:grid;place-items:center;width:31px;height:31px;border-radius:8px;background:#8258ec;color:white;font-size:23px;font-weight:750;line-height:1}
+.screen-head a{color:#eee5ff;font-size:13px;text-underline-offset:4px}
+main{max-width:1180px;margin:auto;padding:26px}
+.intro h1{font-size:29px;letter-spacing:-.9px;line-height:1.2}
+.intro p{margin-top:7px;color:var(--muted);font-size:13px}
+.review{display:grid;grid-template-columns:265px minmax(0,1fr);gap:16px;margin-top:20px}
+.controls,.stage{background:white;border:1px solid var(--line);border-radius:12px;min-width:0}
+.controls{align-self:start;padding:15px}
+.control-group{margin-bottom:17px}
+.control-group h2{font-size:12px;margin-bottom:7px}
+.choice{display:flex;flex-wrap:wrap;gap:5px}
+.choice button{padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#fff;color:#4a3d61;font-size:12px;font-weight:650}
+.choice button[aria-pressed="true"]{background:#efe6ff;border-color:#dfcef9;color:#5026a5}
+#print-button{width:100%;border:0;border-radius:8px;background:var(--violet);color:white;font-weight:700;padding:9px 12px;font-size:13px}
+.control-note{font-size:11px;color:var(--muted);margin-top:9px;line-height:1.5}
+.stage{overflow:hidden}
+.stage-caption{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);font-size:12px}
+.stage-caption strong{font-size:13px}
+.stage-caption span{color:var(--muted);text-align:right}
+.paper-viewport{display:grid;place-items:start center;background:#efecf5;min-height:430px;padding:22px 14px;overflow:auto}
+@media(max-width:760px){.screen-inner,main{padding-inline:12px}.review{grid-template-columns:1fr}.controls{display:grid;grid-template-columns:1fr 1fr;gap:8px}.control-group{margin-bottom:4px}.control-note{margin:0;align-self:center}.paper-viewport{padding-inline:7px}.intro h1{font-size:25px}}
+@media print{
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  html,body,main,.review,.stage,.paper-viewport{margin:0!important;padding:0!important;display:block;background:white;border:0;max-width:none;min-height:0;overflow:visible}
+  .screen-head,.intro,.controls,.stage-caption{display:none!important}
+  .paper{zoom:1!important;box-shadow:none;width:var(--paper-width);min-height:0}
+  .ledger-table thead{display:table-header-group}
+  tr{break-inside:avoid}
+}
+</style>
+<style id="paper-rule"></style>
+</head>
+<body>
+<header class="screen-head"><div class="screen-inner"><div class="brand"><span class="brand-mark" aria-hidden="true">+</span>Pharmadesk</div><a href="/">Back to workspace</a></div></header>
+<main>
+<section class="intro"><h1>Print template samples</h1><p>Preview each paper size with sample data. Use Actual size or 100% when printing a sample.</p></section>
+<div class="review">
+  <aside class="controls" aria-label="Template options">
+    <div class="control-group"><h2>Template</h2><div id="template-options" class="choice" role="group" aria-label="Template"></div></div>
+    <div class="control-group"><h2>Paper size</h2><div id="size-options" class="choice" role="group" aria-label="Paper size"></div></div>
+    <button type="button" id="print-button">Print sample</button>
+    <p class="control-note">Sample records and pharmacy details</p>
+  </aside>
+  <section class="stage" aria-label="Print preview">
+    <div class="stage-caption"><strong id="preview-name"></strong><span id="preview-size"></span></div>
+    <div class="paper-viewport"><article id="paper" class="paper" aria-label="Sample print template"></article></div>
+  </section>
+</div>
+</main>
+<script type="module">
+import {paperSizes as sizes,pageRule,renderPrintLayout} from "/print-layouts.js";
+import {templates,templateKind,templateSizes,sampleTemplate} from "/print-samples.js";
+const search=new URLSearchParams(location.search);
+let template=Object.hasOwn(templates,search.get('template'))?search.get('template'):'invoice';
+let size=search.get('size');
+const allowed=()=>templateSizes(template);
+if (!allowed().includes(size)) size=allowed()[0];
+const byId=id=>document.getElementById(id);
+const paper=byId('paper');
+const stage=document.querySelector('.paper-viewport');
+function previewScale(){
+  const width=sizes[size].width*96/25.4;
+  const max=size==='a4'?.86:1;
+  paper.style.setProperty('--zoom',Math.min(max,Math.max(0.35,(stage.clientWidth-32)/width)));
+}
+function paint(){
+  const dimensions=sizes[size];
+  renderPrintLayout(paper,templateKind(template),size,sampleTemplate(template));
+  byId('paper-rule').textContent=pageRule(size);
+  byId('preview-name').textContent=templates[template];
+  byId('preview-size').textContent=templateKind(template)==='invoice'?`${dimensions.label} thermal roll`:`${dimensions.label} · ${dimensions.width} × ${dimensions.height} mm`;
+  for (const button of byId('template-options').children) button.setAttribute('aria-pressed',String(button.dataset.template===template));
+  byId('size-options').innerHTML=allowed().map(value=>`<button type="button" data-size="${value}" aria-pressed="${value===size}">${sizes[value].label}</button>`).join('');
+  history.replaceState(null,'',`?template=${template}&size=${size}`);
+  previewScale();
+}
+byId('template-options').innerHTML=Object.entries(templates).map(([key,label])=>`<button type="button" data-template="${key}">${label}</button>`).join('');
+byId('template-options').addEventListener('click',event=>{
+  if (!event.target.dataset.template) return;
+  const previous=size;
+  template=event.target.dataset.template;
+  size=allowed().includes(previous)?previous:allowed()[0];
+  paint();
+});
+byId('size-options').addEventListener('click',event=>{
+  if (!event.target.dataset.size) return;
+  size=event.target.dataset.size;
+  paint();
+  byId('size-options').querySelector('[aria-pressed="true"]').focus();
+});
+byId('print-button').addEventListener('click',()=>window.print());
+new ResizeObserver(previewScale).observe(stage);
+paint();
+</script>
+</body>
+</html>
