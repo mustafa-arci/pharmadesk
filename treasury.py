@@ -39,11 +39,24 @@ def balances(db):
     """)]
 
 
-def destination(db, method, bank_id=None):
+CASH_ROUTES = {
+    "cash_sale": "Cash sale",
+    "cash_return": "Cash sale refund",
+    "credit_receipt": "Credit sale collection",
+    "credit_return": "Credit sale refund",
+}
+
+
+def destination(db, method, bank_id=None, drawer_id=None):
     if method == "Cash":
         if bank_id is not None:
             raise ValueError("Clear the bank selection for a cash payment.")
-        return db.execute("SELECT id FROM cash_accounts WHERE kind='cash'").fetchone()[0]
+        if drawer_id is not None:
+            drawer = db.execute("SELECT id FROM cash_accounts WHERE id=? AND kind='cash'",(drawer_id,)).fetchone()
+            if drawer is None:
+                raise ValueError("The cash drawer assigned to this staff group is unavailable.")
+            return drawer[0]
+        return db.execute("SELECT id FROM cash_accounts WHERE kind='cash' ORDER BY id LIMIT 1").fetchone()[0]
     if method == "Bank transfer":
         bank = db.execute("SELECT id FROM cash_accounts WHERE kind='bank' AND id=?", (bank_id,)).fetchone()
         if bank is None:

@@ -170,8 +170,9 @@ def history(db, kind, identifier):
             FROM invoice_return_lines l JOIN products p ON p.id=l.product_id LEFT JOIN batches b ON b.id=l.batch_id
             WHERE l.return_id=? ORDER BY l.id""",(note["id"],))]
     refunds = [dict(row) for row in db.execute(f"""
-        SELECT r.id,r.amount,r.method,r.created,b.name bank,a.staff_name FROM invoice_refunds r
-        LEFT JOIN cash_accounts b ON b.id=r.cash_account_id AND b.kind='bank'
+        SELECT r.id,r.amount,r.method,r.created,CASE WHEN b.kind='bank' THEN b.name END bank,
+               CASE WHEN b.kind='cash' THEN b.name END cash_drawer,a.staff_name FROM invoice_refunds r
+        LEFT JOIN cash_accounts b ON b.id=r.cash_account_id
         LEFT JOIN activity_log a ON a.entity='invoice refund' AND a.entity_id=r.id
         WHERE r.{column}=? ORDER BY r.id DESC
     """,(identifier,))]

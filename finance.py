@@ -86,15 +86,17 @@ def contact_ledger(db, contact):
         documents = db.execute("""SELECT o.id,NULL invoice,o.completed_at created,o.total,i.entered_by
                                  FROM orders o LEFT JOIN invoice_origins i ON i.kind='sale' AND i.invoice_id=o.id
                                  WHERE o.customer_id=? AND o.status IN ('credit','paid')""",(identifier,)).fetchall()
-        payments = db.execute("""SELECT s.*,o.id document_id,b.name bank FROM settlements s JOIN orders o ON o.id=s.order_id
-                                LEFT JOIN cash_accounts b ON b.id=s.cash_account_id AND b.kind='bank'
+        payments = db.execute("""SELECT s.*,o.id document_id,CASE WHEN b.kind='bank' THEN b.name END bank,
+                                CASE WHEN b.kind='cash' THEN b.name END cash_drawer FROM settlements s JOIN orders o ON o.id=s.order_id
+                                LEFT JOIN cash_accounts b ON b.id=s.cash_account_id
                                 WHERE o.customer_id=?""",(identifier,))
     else:
         documents = db.execute("""SELECT p.id,p.invoice,p.created,p.total,i.entered_by FROM purchases p
                                  LEFT JOIN invoice_origins i ON i.kind='purchase' AND i.invoice_id=p.id
                                  WHERE p.supplier_id=?""",(identifier,)).fetchall()
-        payments = db.execute("""SELECT s.*,p.id document_id,b.name bank FROM settlements s JOIN purchases p ON p.id=s.purchase_id
-                                LEFT JOIN cash_accounts b ON b.id=s.cash_account_id AND b.kind='bank'
+        payments = db.execute("""SELECT s.*,p.id document_id,CASE WHEN b.kind='bank' THEN b.name END bank,
+                                CASE WHEN b.kind='cash' THEN b.name END cash_drawer FROM settlements s JOIN purchases p ON p.id=s.purchase_id
+                                LEFT JOIN cash_accounts b ON b.id=s.cash_account_id
                                 WHERE p.supplier_id=?""",(identifier,))
     references = {row["id"]:row["invoice"] if row["invoice"] is not None else f"SO-{row['id']:04d}" for row in documents}
     authors = {row["id"]:row["entered_by"] for row in documents}
@@ -104,12 +106,13 @@ def contact_ledger(db, contact):
         document_id = payment["document_id"]
         rows.append({"id":payment["id"],"reference":references[document_id],"created":payment["created"],
                      "amount":payment["amount"],"type":"payment","method":payment["method"],
-                     "bank":payment["bank"],"entered_by":authors[document_id]})
+                     "bank":payment["bank"],"cash_drawer":payment["cash_drawer"],"entered_by":authors[document_id]})
     kind = "sale" if contact["kind"] == "customer" else "purchase"
     column = returns.invoice_column(kind)
     for table, kind_name, amount_column in (("invoice_returns","return","total"),("invoice_refunds","refund","amount")):
-        fields = "r.method,b.name bank" if kind_name == "refund" else "'' method,NULL bank"
-        bank_join = "LEFT JOIN cash_accounts b ON b.id=r.cash_account_id AND b.kind='bank'" if kind_name == "refund" else ""
+        fields = ("r.method,CASE WHEN b.kind='bank' THEN b.name END bank,CASE WHEN b.kind='cash' THEN b.name END cash_drawer"
+                  if kind_name == "refund" else "'' method,NULL bank,NULL cash_drawer")
+        bank_join = "LEFT JOIN cash_accounts b ON b.id=r.cash_account_id" if kind_name == "refund" else ""
         for entry in db.execute(f"""SELECT r.id,r.created,r.{amount_column} amount,r.{column} document_id,{fields}
                                  FROM {table} r JOIN invoice_balances v ON v.kind=? AND v.document_id=r.{column}
                                  {bank_join} WHERE v.contact_id=?""",(kind,identifier)):

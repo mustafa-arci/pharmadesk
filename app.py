@@ -19,6 +19,7 @@ import db as database
 import audit
 import branding
 import finance
+import pricing
 import reports
 import returns
 import saas
@@ -36,7 +37,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_3"
+SCHEMA_VERSION = "postgres_schema_4"
 
 
 def connect(schema):
@@ -68,9 +69,14 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_3'").fetchone():
+        migrate_pricing_and_drawers(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+        return
     if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
         create_purchase_drafts(db)
         migrate_purchase_fields(db)
+        migrate_pricing_and_drawers(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -140,6 +146,7 @@ def build_schema(db):
     audit.create_invoice_origins(db)
     returns.initialize(db)
     migrate_purchase_fields(db)
+    migrate_pricing_and_drawers(db)
     finance.account_id(db,"income","Sales returns")
     finance.account_id(db,"expense","Purchase returns")
     if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
@@ -185,6 +192,17 @@ def migrate_purchase_fields(db):
         CREATE TABLE IF NOT EXISTS open_sale_return_lines(id INTEGER PRIMARY KEY,
             return_id INTEGER NOT NULL REFERENCES open_sale_returns(id), product_id INTEGER NOT NULL REFERENCES products(id),
             quantity INTEGER NOT NULL, price INTEGER NOT NULL);
+    """)
+
+
+def migrate_pricing_and_drawers(db):
+    db.executescript("""
+        ALTER TABLE products ADD COLUMN IF NOT EXISTS price_2 INTEGER;
+        ALTER TABLE products ADD COLUMN IF NOT EXISTS price_3 INTEGER;
+        ALTER TABLE staff_groups ADD COLUMN IF NOT EXISTS sale_price_bases TEXT NOT NULL DEFAULT '["sale_1"]';
+        ALTER TABLE staff_groups ADD COLUMN IF NOT EXISTS cash_routes TEXT NOT NULL DEFAULT '{}';
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS sale_price_basis TEXT NOT NULL DEFAULT 'sale_1';
+        DROP INDEX IF EXISTS single_cash_drawer;
     """)
 
 
@@ -258,12 +276,14 @@ def inventory_products(db):
 
 def state(db):
     products = inventory_products(db)
-    orders = records(db, """SELECT o.*, COALESCE(c.name,'Walk-in customer') customer,b.name bank,i.entered_by,
+    orders = records(db, """SELECT o.*, COALESCE(c.name,'Walk-in customer') customer,
+                        CASE WHEN b.kind='bank' THEN b.name END bank,
+                        CASE WHEN b.kind='cash' THEN b.name END cash_drawer,i.entered_by,
                         GREATEST(COALESCE(v.balance,0),0) due,GREATEST(-COALESCE(v.balance,0),0) refund_due,
                         COALESCE(v.returned,0) returned,COALESCE(v.net,o.total) net_total
                         FROM orders o LEFT JOIN contacts c ON o.customer_id=c.id
                         LEFT JOIN invoice_balances v ON v.kind='sale' AND v.document_id=o.id
-                        LEFT JOIN cash_accounts b ON b.id=o.cash_account_id AND b.kind='bank'
+                        LEFT JOIN cash_accounts b ON b.id=o.cash_account_id
                         LEFT JOIN invoice_origins i ON i.kind='sale' AND i.invoice_id=o.id
                         ORDER BY o.id DESC""")
     lines = defaultdict(list)
@@ -295,9 +315,11 @@ def state(db):
                     LEFT JOIN (SELECT a.batch_id,SUM(a.quantity) quantity FROM order_batches a
                                JOIN orders o ON o.id=a.order_id WHERE o.status IN ('picking','ready')
                                GROUP BY a.batch_id) r ON r.batch_id=b.id ORDER BY b.expiry,b.id"""),
-                ledger=records(db,"""SELECT l.*, a.name account,b.name bank,i.entered_by
+                ledger=records(db,"""SELECT l.*, a.name account,
+                                  CASE WHEN b.kind='bank' THEN b.name END bank,
+                                  CASE WHEN b.kind='cash' THEN b.name END cash_drawer,i.entered_by
                                   FROM ledger l JOIN finance_accounts a ON a.id=l.account_id
-                                  LEFT JOIN cash_accounts b ON b.id=l.cash_account_id AND b.kind='bank'
+                                  LEFT JOIN cash_accounts b ON b.id=l.cash_account_id
                                   LEFT JOIN settlements s ON l.source IN ('customer_payment','supplier_payment') AND s.id=l.reference
                                   LEFT JOIN invoice_refunds r ON l.source IN ('sales_return_refund','purchase_return_refund') AND r.id=l.reference
                                   LEFT JOIN invoice_origins i
@@ -313,6 +335,12 @@ def staff_state(db, user, modules):
     result["user"] = user
     result["roles"] = accounts.ROLES
     group = accounts.staff_group(db,user["id"],role)
+    bases = pricing.allowed_bases(role,group) if role == "admin" or (role == "sales" and (not group or "orders" in group["rights"])) else []
+    result["sale_price_bases"] = [{"key":basis,"label":pricing.PRICE_LABELS[basis]} for basis in bases]
+    if bases:
+        costs = pricing.stock_costs(db,result["today"],bases) if pricing.COST_BASES.intersection(bases) else {}
+        for product in result["products"]:
+            product["sale_prices"] = pricing.product_prices(product,bases,costs)
     result["staff_rights"] = group["rights"] if group else list(accounts.GROUP_RIGHTS.get(role,{}))
     result["discount_limit"] = (10_000 if role == "admin" else group["discount_limit"] if group else 0)
     if "finance" in modules:
@@ -333,6 +361,8 @@ def staff_state(db, user, modules):
                 LEFT JOIN activity_log a ON a.entity='open sales return' AND a.entity_id=r.id ORDER BY r.id DESC LIMIT 100""")
         result["staff_groups"] = [accounts.group_record(row) for row in records(db,"SELECT * FROM staff_groups ORDER BY name")]
         result["group_rights"] = accounts.GROUP_RIGHTS
+        result["price_rule_options"] = pricing.PRICE_LABELS
+        result["cash_route_options"] = treasury.CASH_ROUTES
         if "purchases" in modules:
             result["purchase_drafts"] = records(db,"""SELECT d.*,c.name supplier FROM purchase_drafts d
                 JOIN contacts c ON c.id=d.supplier_id ORDER BY d.updated DESC,d.id DESC""")
@@ -356,6 +386,9 @@ def staff_state(db, user, modules):
         for contact in result["contacts"]:
             contact["balance"] = balances.get(contact["id"],0)
     else:
+        for product in result["products"]:
+            product.pop("price_2",None)
+            product.pop("price_3",None)
         visible = accounts.VISIBLE_ORDER_STATUSES[role]
         result["orders"] = [order for order in result["orders"] if order["status"] in visible]
         result["purchases"] = []
@@ -474,28 +507,46 @@ def ledger(db, kind, category, description, amount, source=None, reference=None,
     return finance.post_entry(db,account,description,amount,now(),source,reference,method=method,cash_account=cash_account)
 
 
-def cash_destination(db, data, method):
+def cash_destination(db, data, method, route=None):
     bank = data.get("bank_id")
-    return treasury.destination(db,method,integer(bank) if bank not in (None,"") else None)
+    drawer = data.get("_cash_routes",{}).get(route) if route is not None else None
+    return treasury.destination(db,method,integer(bank) if bank not in (None,"") else None,drawer)
 
 
 def create_order(db, data):
     customer = contact_id(db,data["customer_id"],"customer") if data.get("customer_id") else None
     quantities = defaultdict(int)
+    quoted_prices = {}
     for line in line_items(data):
-        quantities[integer(line.get("product_id"))] += integer(line.get("quantity"))
+        product_id = integer(line.get("product_id"))
+        quantities[product_id] += integer(line.get("quantity"))
+        if "quoted_price" in line:
+            quote = line["quoted_price"]
+            if type(quote) is not int or quote < 0:
+                raise ValueError("Refresh the quoted sale price and try again.")
+            if product_id in quoted_prices and quoted_prices[product_id] != quote:
+                raise ValueError("Choose the same pricing method for each line of an item.")
+            quoted_prices[product_id] = quote
     total = 0
     entries = []
+    basis = data.get("_sale_price_basis",pricing.DEFAULT_PRICE)
+    costs = pricing.stock_costs(db,today(),[basis]) if basis in pricing.COST_BASES else {}
     for product_id, quantity in quantities.items():
         product = product_row(db,product_id)
         available = sellable(db,product_id)-reserved(db,product_id)
         if quantity > available:
             raise ValueError(f"{product['name']} has {max(0,available)} units available.")
-        price = product["price"]-apply_percentage(product["price"],data.get("_discount_rate",0))
+        base = pricing.product_prices(product,[basis],costs).get(basis)
+        if base is None:
+            raise ValueError(f"{pricing.PRICE_LABELS[basis]} is unavailable for {product['name']}.")
+        if product_id in quoted_prices and quoted_prices[product_id] != base:
+            raise accounts.AccountError(f"The price for {product['name']} changed. Reopen New sale to see the current price.",409)
+        price = base-apply_percentage(base,data.get("_discount_rate",0))
         total += quantity * price
         entries.append((product_id,quantity,price))
-    order_id = db.execute("INSERT INTO orders(customer_id,status,created,total,notes,discount_rate) VALUES (?,?,?,?,?,?)",
-                          (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0))).lastrowid
+    order_id = db.execute("""INSERT INTO orders(customer_id,status,created,total,notes,discount_rate,sale_price_basis)
+                          VALUES (?,?,?,?,?,?,?)""",
+                          (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis)).lastrowid
     db.executemany("INSERT INTO order_lines VALUES (?,?,?,?)", [(order_id,*line) for line in entries])
     for product_id, quantity, _price in entries:
         reserve_batches(db,order_id,product_id,quantity)
@@ -525,7 +576,7 @@ def change_order(db, data):
             db.execute("UPDATE order_batches SET unit_cost=? WHERE order_id=? AND batch_id=?",
                        (batch["cost"],identifier,batch["batch_id"]))
         stamp = now()
-        cash_account = cash_destination(db,data,payment) if paid else None
+        cash_account = cash_destination(db,data,payment,"cash_sale") if paid else None
         db.execute("UPDATE orders SET status=?,payment=?,completed_at=?,paid_at=?,cash_account_id=? WHERE id=?",
                    (action,payment,stamp,stamp if paid else None,cash_account,identifier))
         if paid:
@@ -688,7 +739,7 @@ def pay_customer(db, data):
     method = data.get("method")
     if method not in finance.PAYMENT_METHODS:
         raise ValueError("Choose a valid payment method.")
-    cash_account = cash_destination(db,data,method)
+    cash_account = cash_destination(db,data,method,"credit_receipt")
     stamp = now()
     payment_id = finance.settlement(db,"customer",identifier,amount,method,stamp,cash_account)
     if amount == remaining:
@@ -734,7 +785,7 @@ def create_open_sale_return(db, data):
     if total > 10_000_000_000:
         raise ValueError("The return amount is too large.")
     stamp = now()
-    account = cash_destination(db,{},"Cash")
+    account = cash_destination(db,data,"Cash","cash_return")
     identifier = db.execute("""INSERT INTO open_sale_returns(customer_id,total,reason,created,request_key)
         VALUES (?,?,?,?,?)""",(customer,total,reason,stamp,key)).lastrowid
     db.executemany("INSERT INTO open_sale_return_lines(return_id,product_id,quantity,price) VALUES (?,?,?,?)",
@@ -751,7 +802,11 @@ def refund_invoice_return(db, data):
     method = data.get("method")
     if method not in finance.PAYMENT_METHODS:
         raise ValueError("Choose a valid refund payment method.")
-    account = cash_destination(db,data,method)
+    route = None
+    if kind == "sale":
+        order = db.execute("SELECT payment FROM orders WHERE id=?",(identifier,)).fetchone()
+        route = "credit_return" if order and order["payment"] == "On account" else "cash_return"
+    account = cash_destination(db,data,method,route)
     key = return_request_key(db,"invoice_refunds",data)
     refund_id = returns.refund(db,kind,identifier,amount,method,account,now(),key)
     reference = invoice_reference(db,kind,identifier)
@@ -852,6 +907,10 @@ def save_product(db, data):
         db.execute("UPDATE products SET pack_size=? WHERE id=?",(integer(data["pack_size"]),identifier))
     if "manufacturer" in data:
         db.execute("UPDATE products SET manufacturer=? WHERE id=?",(clean(data,"manufacturer",False),identifier))
+    for column in ("price_2","price_3"):
+        if column in data:
+            value = data[column]
+            db.execute(f"UPDATE products SET {column}=? WHERE id=?",(money(value) if value not in (None,"") else None,identifier))
     return identifier
 
 
@@ -996,19 +1055,40 @@ def save_staff_group(db, data):
     role = data.get("role")
     rights = data.get("rights")
     if not isinstance(role,str) or role not in accounts.GROUP_RIGHTS:
-        raise ValueError("Choose Sales agent, Stockroom or Cashier as the base role.")
+        raise ValueError("Choose a valid base role.")
     if not isinstance(rights,list) or any(not isinstance(right,str) or right not in accounts.GROUP_RIGHTS[role] for right in rights):
         raise ValueError("Choose permissions available to the base role.")
     limit = percentage(data.get("discount_limit")) if "orders" in rights else 0
     name = clean(data,"name")
-    fields = (name,role,",".join(sorted(set(rights))),limit)
-    if data.get("id") is None:
-        return db.execute("INSERT INTO staff_groups(name,role,rights,discount_limit) VALUES (?,?,?,?)",fields).lastrowid
-    identifier = integer(data["id"])
-    group = db.execute("SELECT role FROM staff_groups WHERE id=?",(identifier,)).fetchone()
-    if not group or group["role"] != role:
-        raise ValueError("Choose an existing group. Its base role is set when the group is created.")
-    db.execute("UPDATE staff_groups SET name=?,role=?,rights=?,discount_limit=? WHERE id=?",(*fields,identifier))
+    identifier = integer(data["id"]) if data.get("id") is not None else None
+    previous = None
+    if identifier is not None:
+        previous = db.execute("SELECT * FROM staff_groups WHERE id=?",(identifier,)).fetchone()
+        if not previous or previous["role"] != role:
+            raise ValueError("The base role is set when the staff group is created.")
+        previous = accounts.group_record(previous)
+    bases = data.get("sale_price_bases",previous["sale_price_bases"] if previous else [pricing.DEFAULT_PRICE])
+    if not isinstance(bases,list) or any(not isinstance(basis,str) or basis not in pricing.PRICE_LABELS for basis in bases):
+        raise ValueError("Choose valid sale pricing permissions.")
+    if not bases and (role == "admin" or "orders" in rights):
+        raise ValueError("Allow at least one pricing method for staff who enter sales.")
+    routes = data.get("cash_routes",previous["cash_routes"] if previous else {})
+    if not isinstance(routes,dict) or any(key not in treasury.CASH_ROUTES for key in routes):
+        raise ValueError("Choose a valid cash transaction type.")
+    validated_routes = {}
+    for route,value in routes.items():
+        if value in (None,""):
+            continue
+        account = cash_account_row(db,value)
+        if account["kind"] != "cash":
+            raise ValueError("Choose a cash drawer for each cash transaction.")
+        validated_routes[route] = account["id"]
+    fields = (name,role,",".join(sorted(set(rights))),limit,json.dumps(list(dict.fromkeys(bases))),json.dumps(validated_routes))
+    if identifier is None:
+        return db.execute("""INSERT INTO staff_groups(name,role,rights,discount_limit,sale_price_bases,cash_routes)
+                            VALUES (?,?,?,?,?,?)""",fields).lastrowid
+    db.execute("""UPDATE staff_groups SET name=?,role=?,rights=?,discount_limit=?,sale_price_bases=?,cash_routes=? WHERE id=?""",
+               (*fields,identifier))
     return identifier
 
 
@@ -1099,6 +1179,14 @@ def add_bank(db, data):
     return db.execute("INSERT INTO cash_accounts(kind,name,opening_balance) VALUES ('bank',?,?)",(name,opening)).lastrowid
 
 
+def add_cash_drawer(db, data):
+    name = clean(data,"name")
+    if db.execute("SELECT 1 FROM cash_accounts WHERE kind='cash' AND name=?",(name,)).fetchone():
+        raise accounts.AccountError("A cash drawer with that name already exists.",409)
+    opening = money(data.get("opening_balance"))
+    return db.execute("INSERT INTO cash_accounts(kind,name,opening_balance) VALUES ('cash',?,?)",(name,opening)).lastrowid
+
+
 def cash_account_row(db, value):
     row = db.execute("SELECT * FROM cash_accounts WHERE id=?",(integer(value),)).fetchone()
     if row is None:
@@ -1124,9 +1212,9 @@ def transfer_funds(db, data):
     return treasury.transfer(db,source["id"],target["id"],money(data.get("amount"),1),clean(data,"description"),now())
 
 
-def payment_detail(db, method, bank_id=None):
-    bank = db.execute("SELECT name FROM cash_accounts WHERE kind='bank' AND id=?",(bank_id,)).fetchone()
-    return f"{method} · {bank['name']}" if bank else method or ""
+def payment_detail(db, method, account_id=None):
+    account = db.execute("SELECT name FROM cash_accounts WHERE id=?",(account_id,)).fetchone() if account_id else None
+    return f"{method} · {account['name']}" if account and method else method or ""
 
 
 def audit_change(db, user, path, identifier, data):
@@ -1138,7 +1226,8 @@ def audit_change(db, user, path, identifier, data):
         status = "picking" if path == "/api/orders" else data["action"]
         db.execute("""INSERT INTO order_activity(order_id,status,staff_id,created,staff_name)
                    VALUES (?,?,?,?,?)""",(identifier,status,user["id"],stamp,user["name"]))
-        detail = payment_detail(db,data.get("payment"),data.get("bank_id")) if status == "paid" else ""
+        account_id = db.execute("SELECT cash_account_id FROM orders WHERE id=?",(identifier,)).fetchone()[0] if status == "paid" else None
+        detail = payment_detail(db,data.get("payment"),account_id) if status == "paid" else ""
         audit.log(db,user,stamp,audit.ORDER_ACTIONS[status],"sale",identifier,audit.order_reference(identifier),detail)
         return
     if path == "/api/purchase-drafts":
@@ -1207,6 +1296,8 @@ def audit_change(db, user, path, identifier, data):
         event = ("Updated voucher template","voucher template",data["name"],"")
     elif path == "/api/banks":
         event = ("Added bank","cash account",data["name"],"")
+    elif path == "/api/cash-drawers":
+        event = ("Added cash drawer","cash account",data["name"],"")
     elif path == "/api/cash-opening":
         account = cash_account_row(db,identifier)
         event = ("Set opening balance","cash account",account["name"],f"Rs {Decimal(account['opening_balance'])/100:,.2f}")
@@ -1233,7 +1324,7 @@ ACTIONS = {"/api/orders":create_order,"/api/order-status":change_order,"/api/pur
            "/api/pharmacy-profile":branding.save,
            "/api/print-settings":branding.save_print_settings,
            "/api/invoice-returns":create_invoice_return,"/api/invoice-refunds":refund_invoice_return,
-           "/api/banks":add_bank,"/api/cash-opening":set_opening_balance,"/api/cash-transfer":transfer_funds}
+           "/api/banks":add_bank,"/api/cash-drawers":add_cash_drawer,"/api/cash-opening":set_opening_balance,"/api/cash-transfer":transfer_funds}
 ACCOUNT_ROUTES = {"/api/setup","/api/login","/api/logout","/api/password","/api/users"}
 # Which plan modules each page, write action and report needs (see saas.MODULES).
 PAGE_MODULES = {"purchases":{"purchases"},"suppliers":{"purchases"},"finance":{"finance"},
@@ -1242,7 +1333,7 @@ POST_MODULES = {"/api/purchases":"purchases","/api/purchase-payment":"purchases"
                 "/api/purchase-drafts":"purchases",
                 "/api/open-sale-returns":"returns",
                 "/api/voucher-templates":"finance","/api/vouchers":"finance",
-                "/api/finance-accounts":"finance","/api/banks":"finance","/api/cash-opening":"finance",
+                "/api/finance-accounts":"finance","/api/banks":"finance","/api/cash-drawers":"finance","/api/cash-opening":"finance",
                 "/api/cash-transfer":"finance","/api/invoice-returns":"returns","/api/invoice-refunds":"returns",
                 "/api/product-import":"import"}
 REPORT_MODULES = {"sales":("reports",),"inventory":("reports",),"purchases":("reports","purchases"),
@@ -1670,10 +1761,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not can_update(db,path,data,user["role"]):
                         raise accounts.AccountError("Your role does not have permission for this action.",403)
                     group = accounts.staff_group(db,user["id"],user["role"])
+                    data["_cash_routes"] = group["cash_routes"] if group else {}
                     right = {"/api/orders":"orders","/api/contacts":"customers","/api/order-status":data.get("action")}.get(path)
-                    if right and group and right not in group["rights"]:
+                    if right and group and user["role"] != "admin" and right not in group["rights"]:
                         raise accounts.AccountError("Your staff group does not have permission for this action.",403)
                     if path == "/api/orders":
+                        bases = pricing.allowed_bases(user["role"],group)
+                        basis = data.get("price_basis") or (bases[0] if bases else None)
+                        if not isinstance(basis,str) or basis not in bases:
+                            raise accounts.AccountError("Your staff group cannot use that sale pricing method.",403)
+                        data["_sale_price_basis"] = basis
                         rate = percentage(data.get("discount"))
                         limit = 10_000 if user["role"] == "admin" else group["discount_limit"] if group else 0
                         if rate > limit:

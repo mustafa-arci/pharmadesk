@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import time
@@ -24,6 +25,7 @@ VISIBLE_ORDER_STATUSES = {
 }
 ORDER_ACTIONS = {"sales": {"cancelled"}, "stockroom": {"ready"}, "cashier": {"paid"}}
 GROUP_RIGHTS = {
+    "admin": {},
     "sales": {"orders":"Create sales", "cancelled":"Cancel orders", "customers":"Manage customers"},
     "stockroom": {"ready":"Mark orders ready"},
     "cashier": {"paid":"Record checkout payments"},
@@ -116,6 +118,8 @@ def staff_group(db, user, role):
 def group_record(row):
     record = dict(row)
     record["rights"] = record["rights"].split(",") if record["rights"] else []
+    record["sale_price_bases"] = json.loads(record["sale_price_bases"])
+    record["cash_routes"] = json.loads(record["cash_routes"])
     return record
 
 

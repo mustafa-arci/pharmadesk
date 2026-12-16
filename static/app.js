@@ -113,7 +113,7 @@ const ACTION_NEEDS = {'new-purchase':['purchases'],'edit-purchase-draft':['purch
   'purchase-returns':['returns'],'sale-returns':['returns'],'new-expense':['finance'],'new-income':['finance'],'new-capital':['finance'],
   'open-sale-returns':['returns'],'new-open-return':['returns'],
   'go-finance':['finance'],'finance-accounts':['finance'],'new-finance-account':['finance'],'add-bank':['finance'],
-  'cash-opening':['finance'],'fund-transfer':['finance'],'voucher-templates':['finance'],'post-voucher':['finance'],'bulk-products':['import'],'print-labels':['barcodes'],
+  'cash-opening':['finance'],'add-cash-drawer':['finance'],'fund-transfer':['finance'],'voucher-templates':['finance'],'post-voucher':['finance'],'bulk-products':['import'],'print-labels':['barcodes'],
   'report-sales':REPORT_NEEDS.sales,'report-inventory':REPORT_NEEDS.inventory,
   'report-sales-returns':REPORT_NEEDS['sales-returns'],'report-purchase-returns':REPORT_NEEDS['purchase-returns']};
 const has = (...modules) => !data?.modules || modules.every(module=>data.modules.includes(module));
@@ -480,11 +480,11 @@ function dashboardOrders(orders, empty) {
 }
 
 function dashboardCash() {
-  const drawer=data.cash_accounts.find(account=>account.kind==='cash');
+  const drawers=data.cash_accounts.filter(account=>account.kind==='cash');
   const banks=data.cash_accounts.filter(account=>account.kind==='bank');
   const bankValue=banks.length?cash(banks.reduce((sum,bank)=>sum+bank.balance,0)):'No banks added';
   return dashboardPanel('Cash & bank',`<div class="workbench-balances"><div><span>Cash available</span>
-    <strong>${drawer.balance===null?'Set opening cash':cash(drawer.balance)}</strong></div>
+    <strong>${drawers.some(drawer=>drawer.balance===null)?'Set opening cash':cash(drawers.reduce((sum,drawer)=>sum+drawer.balance,0))}</strong></div>
     <div><span>Bank available</span><strong>${bankValue}</strong></div></div>`,
     btn('Manage','arrow',action('go-finance'),'small'));
 }
@@ -733,7 +733,7 @@ function financePage() {
     <section class="panel"><div class="list-toolbar">${tabs(financeTab,[['all','All transactions'],['income','Income'],['expense','Expenses'],['equity','Equity / capital']],'finance')}${searchBox('Search transactions…')}</div>
     ${table(['Description','Account','Date','Head','Payment','Amount'],entries.map(l=>`<tr><td class="primary-cell">${esc(l.description)}${['sale','purchase','customer_payment','supplier_payment','sales_return_refund','purchase_return_refund'].includes(l.source)?invoiceOrigin(l.entered_by):''}${l.kind==='equity'?`<small class="cell-sub">${l.amount<0?'Withdrawal':'Contribution'}</small>`:''}</td><td>${esc(l.account)}</td>
     <td>${dateLabel(l.created)}</td><td>${badge({income:'paid',expense:'picking',equity:'ready'}[l.kind],financeHeads[l.kind])}</td>
-    <td>${esc(paymentLabel(l.payment_method,l.bank)||'—')}</td><td class="primary-cell nowrap">${cash(l.amount)}</td></tr>`).join(''),'No transactions found.')}</section>`;
+    <td>${esc(paymentLabel(l.payment_method,l.bank||l.cash_drawer)||'—')}</td><td class="primary-cell nowrap">${cash(l.amount)}</td></tr>`).join(''),'No transactions found.')}</section>`;
 }
 
 function paymentLabel(method, bank) {
@@ -742,7 +742,8 @@ function paymentLabel(method, bank) {
 
 function cashPanel() {
   return `<section class="panel cash-panel"><div class="list-toolbar"><div><h2>Cash &amp; bank</h2><p class="form-help">Enter balances as of the start of tracking. Cash and bank transfers update these balances as you record them.</p></div>
-    <div class="heading-actions">${data.cash_accounts.length>1?btn('Transfer funds',null,action('fund-transfer')):''}${btn('Add bank','plus',action('add-bank'),'primary')}</div></div>
+    <div class="heading-actions">${data.cash_accounts.length>1?btn('Transfer funds',null,action('fund-transfer')):''}
+    ${btn('Add cash drawer','plus',action('add-cash-drawer'))}${btn('Add bank','plus',action('add-bank'),'primary')}</div></div>
     ${table(['Account','Opening balance','Tracked movement','Available',''],data.cash_accounts.map(account=>`<tr>
       <td class="primary-cell">${esc(account.name)}<small class="cell-sub">${account.kind==='cash'?'Cash':'Bank'}</small></td>
       <td>${account.opening_balance===null?'—':cash(account.opening_balance)}</td><td>${cash(account.movement)}</td>
@@ -809,8 +810,10 @@ function usersPage() {
       <td>${user.active?badge('paid','Active'):badge('cancelled','Inactive')}</td>
       <td class="right">${btn('Edit','edit',action('edit-user',user.id),'small')}</td></tr>`).join(''),'No matching staff accounts.')}</section>
     <section class="panel role-panel"><div class="panel-head"><h2>Staff groups</h2>${btn('Add group','plus',action('new-staff-group'))}</div>
-    ${table(['Group','Base role','Permissions','Discount limit',''],groups.map(group=>`<tr><td>${esc(group.name)}</td><td>${esc(data.roles[group.role])}</td>
-      <td>${esc(group.rights.map(right=>data.group_rights[group.role][right]).join(', ')||'View only')}</td><td>${group.discount_limit/100}%</td>
+    ${table(['Group','Base role','Permissions','Sale pricing','Discount limit',''],groups.map(group=>`<tr><td>${esc(group.name)}</td><td>${esc(data.roles[group.role])}</td>
+      <td>${esc(group.role==='admin'?'Administrator':group.rights.map(right=>data.group_rights[group.role][right]).join(', ')||'View only')}</td>
+      <td>${esc(group.role==='admin'||group.rights.includes('orders')?group.sale_price_bases.map(key=>data.price_rule_options[key]).join(', '):'—')}</td>
+      <td>${group.rights.includes('orders')?group.discount_limit/100+'%':'—'}</td>
       <td class="right">${btn('Edit','edit',action('edit-staff-group',group.id),'small')}</td></tr>`).join(''),'No custom staff groups configured.')}</section>
     <section class="panel role-panel"><div class="panel-head"><h2>Role permissions</h2></div>
     <dl class="role-permissions">${Object.entries(data.roles).map(([key,label])=>`<div><dt>${esc(label)}</dt><dd>${esc(roleDetails[key])}</dd></div>`).join('')}</dl></section>`;
@@ -1100,8 +1103,10 @@ function selectedProduct(input,list) {
 function orderForm(productId) {
   const available = data.products.filter(p=>p.available>0);
   const customers = data.contacts.filter(c=>c.kind==='customer');
+  const bases = data.sale_price_bases||[];
   modal('New sale','Enter the medicines and send the order to the stockroom.',`
     <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
+    ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
     <div class="section-label">Order items</div>${productList(available)}<div id="lines"></div>
     ${btn('Add item','plus',action('add-line'),'small')}
     ${data.discount_limit?textField('discount','Sale discount (%)',0,`type="number" min="0" max="${data.discount_limit/100}" step="0.01"`):''}
@@ -1109,7 +1114,10 @@ function orderForm(productId) {
     <div class="order-total">Order total <strong id="line-total">Rs 0</strong></div>`,form=>{
       const lines = readSaleLines(available);
       if (!lines) return;
-      submit('orders',{...formData(form),lines},'Order sent to the stockroom.',result=>{
+      const fields=formData(form);
+      const basis=fields.price_basis||bases[0]?.key||'sale_1';
+      for (const line of lines) line.quoted_price=available.find(product=>product.id===line.product_id)?.sale_prices?.[basis];
+      submit('orders',{...fields,price_basis:basis,lines},'Order sent to the stockroom.',result=>{
         salesTab='picking';
         navigate('sales');
         orderDetails(result.id);
@@ -1228,11 +1236,16 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
       <small class="cell-sub purchase-line-summary" aria-live="polite"></small></div>`:''}</div>`;
   function update() {
     const rows = [...lines.querySelectorAll('.line-item')];
+    const basis=dialog.querySelector('[name="price_basis"]')?.value||data.sale_price_bases?.[0]?.key||'sale_1';
     let total = 0;
     for (const row of rows) {
-      const product = selectedProduct(row.querySelector('.product-picker'),products);
+      const picker=row.querySelector('.product-picker');
+      const product = selectedProduct(picker,products);
       const count = Number(row.querySelector('[name="quantity"]').value);
-      const listPrice=product?.price||0;
+      const base=product?.sale_prices?.[basis];
+      const missing=!purchase&&!openReturn&&product&&base===undefined;
+      if (!purchase&&!openReturn) picker.setCustomValidity(missing?'The selected pricing method is unavailable for this item.':'');
+      const listPrice=base??0;
       const discount=purchase||openReturn?0:Number(dialog.querySelector('[name="discount"]')?.value||0);
       const price = purchase ? Math.round(Number(row.querySelector('[name="cost"]').value)*100) : openReturn?
         Math.round(Number(row.querySelector('[name="refund_price"]').value)*100) :
@@ -1257,7 +1270,7 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
       } else {
         total+=gross;
         const amount=row.querySelector('.line-amount span');
-        if (amount) amount.textContent=cash(gross);
+        if (amount) amount.textContent=missing?'Price unavailable':cash(gross);
       }
       row.querySelector('.remove-line').disabled = rows.length===1;
     }
@@ -1284,6 +1297,7 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
   lines.addEventListener('input',event=>{event.target.setCustomValidity('');update();});
   lines.addEventListener('change',update);
   if (!purchase) dialog.querySelector('[name="discount"]')?.addEventListener('input',update);
+  if (!purchase) dialog.querySelector('[name="price_basis"]')?.addEventListener('change',update);
   lines.addEventListener('keydown',event=>{
     const input = event.target.closest('.product-picker');
     if (!input || event.key!=='Enter') return;
@@ -1340,7 +1354,7 @@ function orderDetails(id) {
     ${invoiceOrigin(order.entered_by)}
     <div class="detail-status">${badge(status,statusLabels[status])}
     ${order.returned?`<span>Returned ${cash(order.returned)} · Net invoice ${cash(order.net_total)}</span>`:''}
-    ${status==='paid'?`<span>${order.payment==='On account'?'Settled through the customer ledger':`Payment · ${esc(paymentLabel(order.payment,order.bank))}`}</span>`:''}</div>
+    ${status==='paid'?`<span>${order.payment==='On account'?'Settled through the customer ledger':`Payment · ${esc(paymentLabel(order.payment,order.bank||order.cash_drawer))}`}</span>`:''}</div>
     ${order.notes?`<p class="detail-note">${esc(order.notes)}</p>`:''}
     <div class="inner-table">${items}</div>${allocations}${showPrices?`<div class="order-total">Total <strong>${cash(order.total)}</strong></div>`:''}
     ${activity}
@@ -1427,6 +1441,7 @@ function printReceipt(id) {
   } else {
     payments.push({label:'Paid by',value:order.payment});
     if (order.bank) payments.push({label:'Bank',value:order.bank});
+    if (order.cash_drawer) payments.push({label:'Cash drawer',value:order.cash_drawer});
     const payer=order.activity.find(entry=>entry.status==='paid');
     if (payer) payments.push({label:'Payment recorded by',value:payer.name});
   }
@@ -1475,7 +1490,7 @@ async function showInvoiceReturns(kind,id) {
       <div class="order-total">Return total <strong>${cash(note.total)}</strong></div>
       ${btn('Print return note','print',`data-print-return="${note.id}"`,'small')}</div>`).join('');
     const refunds=result.refunds.map(entry=>`<tr><td>RF-${String(entry.id).padStart(4,'0')}</td><td>${dateLabel(entry.created)}</td>
-      <td>${esc(entry.staff_name||'Unavailable')}</td><td>${esc(paymentLabel(entry.method,entry.bank))}</td>
+      <td>${esc(entry.staff_name||'Unavailable')}</td><td>${esc(paymentLabel(entry.method,entry.bank||entry.cash_drawer))}</td>
       <td class="primary-cell">${cash(entry.amount)}</td></tr>`).join('');
     modal(title,`Original invoice ${esc(result.invoice)}`,`
       <div class="detail-status"><span>Returned ${cash(result.balance.returned)}</span>
@@ -1605,7 +1620,9 @@ function productForm(id,afterSave,onBack) {
     ${textField('unit','Selling unit',item?.unit,'required maxlength="250" placeholder="e.g. Strip"')}
     ${textField('pack_size','Selling units per pack',item?.pack_size??1,'required type="number" min="1" max="10000000" step="1"')}
     ${textField('manufacturer','Manufacturer',item?.manufacturer,'maxlength="250"')}
-    ${textField('price','Sale price (Rs)',item?item.price/100:'','required type="number" min="0" step="0.01"')}
+    ${textField('price','Sale price 1 (Rs)',item?item.price/100:'','required type="number" min="0" step="0.01"')}
+    ${textField('price_2','Sale price 2 (Rs)',item?.price_2==null?'':item.price_2/100,'type="number" min="0" step="0.01"')}
+    ${textField('price_3','Sale price 3 (Rs)',item?.price_3==null?'':item.price_3/100,'type="number" min="0" step="0.01"')}
     ${textField('reorder','Reorder level',item?.reorder??10,'required type="number" min="0"')}</div>`,
     form=>submit('products',{...formData(form),id},item?'Product updated.':'Product added.',result=>{
       if (afterSave) { afterSave(result);return; }
@@ -1849,6 +1866,13 @@ function openingBalanceForm(id) {
     form=>submit('cash-opening',{...formData(form),id},'Opening balance saved.'));
 }
 
+function addCashDrawer() {
+  modal('Add cash drawer','Assign this drawer to a staff group from Users & roles.',
+    textField('name','Drawer name','','required maxlength="250"')+
+    textField('opening_balance','Opening cash (Rs)',0,'required type="number" min="0" step="0.01"'),
+    form=>submit('cash-drawers',formData(form),'Cash drawer added.'));
+}
+
 function fundTransferForm() {
   const accounts=data.cash_accounts.filter(account=>account.opening_balance!==null);
   if (accounts.length<2) {
@@ -1880,7 +1904,7 @@ async function showContactLedger(id) {
     const rows = result.rows.map(entry=>`<tr><td class="nowrap">${dateLabel(entry.created)}</td>
       <td class="primary-cell">${esc(entry.reference)}${entry.invoice_reference?`<small class="cell-sub">Invoice ${esc(entry.invoice_reference)}</small>`:''}${invoiceOrigin(entry.entered_by)}</td>
       <td>${ledgerActivity(entry,customer)}
-      ${entry.method?`<small class="cell-sub">${esc(paymentLabel(entry.method,entry.bank))}</small>`:''}</td>
+      ${entry.method?`<small class="cell-sub">${esc(paymentLabel(entry.method,entry.bank||entry.cash_drawer))}</small>`:''}</td>
       <td class="nowrap">${ledgerIncreasesBalance(entry)?cash(entry.amount):'—'}</td>
       <td class="nowrap">${ledgerIncreasesBalance(entry)?'—':cash(entry.amount)}</td>
       <td class="primary-cell nowrap">${cash(entry.balance)}</td></tr>`).join('');
@@ -1913,7 +1937,7 @@ function printContactLedger(contact,result) {
   const period=first?dateLabel(first)+(first.slice(0,10)===last.slice(0,10)?'':` to ${dateLabel(last)}`):'No recorded transactions';
   const rows=result.rows.map(entry=>{
     const charge=ledgerIncreasesBalance(entry);
-    const payment=paymentLabel(entry.method,entry.bank);
+    const payment=paymentLabel(entry.method,entry.bank||entry.cash_drawer);
     const activity=[ledgerActivity(entry,customer),payment,entry.invoice_reference?`Invoice ${entry.invoice_reference}`:''].filter(Boolean).join(' · ');
     return {date:dateLabel(entry.created,{day:'numeric',month:'short'}),reference:entry.reference,
       enteredBy:entry.entered_by,activity,charge:charge?entry.amount:0,payment:charge?0:entry.amount,balance:entry.balance};
@@ -2054,7 +2078,7 @@ function userForm(id) {
     <div class="form-grid">${textField('name','Full name',user?.name,'required maxlength="80"')}
     ${textField('username','Username',user?.username,'required minlength="3" maxlength="32" autocomplete="off" autocapitalize="none" '+(own?'readonly':''))}
     <label>Role<select name="role" ${own?'disabled':''}>${Object.entries(data.roles).map(([key,label])=>option(key,label,key===(user?.role||'sales'))).join('')}</select></label>
-    ${own?'':'<label>Staff group<select name="group_id"></select></label>'}
+    <label>Staff group<select name="group_id"></select></label>
     ${user?`<label>Account status<select name="active" ${own?'disabled':''}>${option('yes','Active',user.active)}${option('no','Inactive',!user.active)}</select></label>`:''}</div>
     ${own?'':textField('password',user?'New password (optional)':'Password','','type="password" minlength="10" maxlength="128" autocomplete="new-password" '+(user?'':'required'))}
     <small class="form-help">${own?'Use My account to change your password.':user?'Leave the password blank to keep the current one.':'Use at least 10 characters. Share the password privately with the staff member.'}</small>`,form=>{
@@ -2062,43 +2086,71 @@ function userForm(id) {
       submit('users',{...fields,id,role:own?user.role:fields.role,active:own || fields.active!=='no'},
         user?'Staff account updated.':'Staff account added.');
     });
-  if (!own) {
-    const form=dialog.querySelector('form');
-    const groups=form.elements.group_id;
-    function updateGroupOptions(selected) {
-      groups.innerHTML=option('','Default role permissions')+(data.staff_groups||[])
-        .filter(group=>group.role===form.elements.role.value)
-        .map(group=>option(group.id,group.name,group.id===selected)).join('');
-    }
-    updateGroupOptions(user?.group_id);
-    form.elements.role.addEventListener('change',()=>updateGroupOptions(null));
+  const form=dialog.querySelector('form');
+  const groups=form.elements.group_id;
+  function updateGroupOptions(selected) {
+    groups.innerHTML=option('','Default role permissions')+(data.staff_groups||[])
+      .filter(group=>group.role===form.elements.role.value)
+      .map(group=>option(group.id,group.name,group.id===selected)).join('');
   }
+  updateGroupOptions(user?.group_id);
+  form.elements.role.addEventListener('change',()=>updateGroupOptions(null));
 }
 
 function staffGroupForm(id) {
   const group=data.staff_groups.find(item=>item.id===id);
+  const initialPrices=group?.sale_price_bases||['sale_1'];
+  const drawers=data.cash_accounts.filter(account=>account.kind==='cash');
   modal(group?'Edit staff group':'Add staff group','Choose which actions this group can use within its base role.',`
     ${textField('name','Group name',group?.name,'required maxlength="250"')}
     <label>Base role<select name="role" ${group?'disabled':''}>${Object.keys(data.group_rights)
-      .map(role=>option(role,data.roles[role],role===group?.role)).join('')}</select></label>
+      .map(role=>option(role,data.roles[role],role===(group?.role||'sales'))).join('')}</select></label>
     <div id="group-actions"></div>${textField('discount_limit','Maximum sale discount (%)',(group?.discount_limit??0)/100,
-      'type="number" min="0" max="100" step="0.01"')}`,form=>{
+      'type="number" min="0" max="100" step="0.01"')}
+    <fieldset id="group-pricing"><legend>Sale pricing permissions</legend>
+      ${Object.entries(data.price_rule_options).map(([key,label])=>`<label class="return-restock"><input type="checkbox" name="sale_price_bases" value="${key}" ${initialPrices.includes(key)?'checked':''}> ${esc(label)}</label>`).join('')}
+      <label>Default pricing method<select name="default_price_basis"></select></label></fieldset>
+    <fieldset id="group-cash-routes"><legend>Cash accounts by transaction</legend><div class="form-grid">
+      ${Object.entries(data.cash_route_options).map(([key,label])=>`<label>${esc(label)}<select name="cash_${key}">${option('','Default cash drawer')}
+        ${drawers.map(drawer=>option(drawer.id,drawer.name,drawer.id===group?.cash_routes?.[key])).join('')}</select></label>`).join('')}
+    </div></fieldset>`,form=>{
       const fields=formData(form);
-      const rights=new FormData(form).getAll('rights');
-      submit('staff-groups',{...fields,id,role:group?.role||fields.role,rights},'Staff group saved.');
-    });
+      const choices=new FormData(form);
+      const rights=choices.getAll('rights');
+      const selected=choices.getAll('sale_price_bases');
+      const defaultPrice=fields.default_price_basis;
+      const sale_price_bases=selected.includes(defaultPrice)?[defaultPrice,...selected.filter(basis=>basis!==defaultPrice)]:selected;
+      const cash_routes=Object.fromEntries(Object.keys(data.cash_route_options).map(key=>[key,fields[`cash_${key}`]||'']));
+      submit('staff-groups',{...fields,id,role:group?.role||fields.role,rights,sale_price_bases,cash_routes},'Staff group saved.');
+    },'Save group',true);
   const form=dialog.querySelector('form');
+  const priceFields=form.querySelector('#group-pricing');
+  const defaultPrice=form.elements.default_price_basis;
+  function updateDefaultPrice(preferred) {
+    const prices=[...priceFields.querySelectorAll('input:checked')].map(input=>input.value);
+    defaultPrice.innerHTML=prices.map(key=>option(key,data.price_rule_options[key],key===preferred)).join('');
+  }
+  priceFields.addEventListener('change',event=>{
+    if (event.target!==defaultPrice) updateDefaultPrice(defaultPrice.value);
+  });
+  updateDefaultPrice(initialPrices[0]);
   function updatePermissions() {
-    const choices=data.group_rights[form.elements.role.value];
+    const role=form.elements.role.value;
+    const choices=data.group_rights[role];
     form.querySelector('#group-actions').innerHTML=Object.entries(choices).map(([key,label])=>
       `<label class="return-restock"><input type="checkbox" name="rights" value="${esc(key)}" ${(!group||group.rights.includes(key))?'checked':''}> ${esc(label)}</label>`).join('');
     function updateDiscountField() {
       const enabled=!!form.querySelector('[value="orders"]:checked');
       form.elements.discount_limit.disabled=!enabled;
       form.elements.discount_limit.closest('label').hidden=!enabled;
+      priceFields.hidden=!enabled&&role!=='admin';
+      priceFields.disabled=priceFields.hidden;
     }
     form.querySelector('#group-actions').onchange=updateDiscountField;
     updateDiscountField();
+    const routes=form.querySelector('#group-cash-routes');
+    routes.hidden=!['admin','cashier'].includes(role);
+    routes.disabled=routes.hidden;
   }
   form.elements.role.addEventListener('change',updatePermissions);
   updatePermissions();
@@ -2351,6 +2403,7 @@ function editPharmacyProfile() {
 }
 
 const actions = {
+  'add-cash-drawer':addCashDrawer,
   'open-sale-returns':openSaleReturns,'new-open-return':openSaleReturnForm,
   'new-staff-group':staffGroupForm,'edit-staff-group':staffGroupForm,
   'voucher-templates':voucherTemplateList,'new-voucher-template':voucherTemplateForm,'edit-voucher-template':voucherTemplateForm,'post-voucher':voucherForm,
