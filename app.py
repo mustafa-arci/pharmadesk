@@ -37,7 +37,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_4"
+SCHEMA_VERSION = "postgres_schema_5"
 
 
 def connect(schema):
@@ -69,14 +69,20 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_4'").fetchone():
+        migrate_cash_routes(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+        return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_3'").fetchone():
         migrate_pricing_and_drawers(db)
+        migrate_cash_routes(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
         create_purchase_drafts(db)
         migrate_purchase_fields(db)
         migrate_pricing_and_drawers(db)
+        migrate_cash_routes(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -147,6 +153,7 @@ def build_schema(db):
     returns.initialize(db)
     migrate_purchase_fields(db)
     migrate_pricing_and_drawers(db)
+    migrate_cash_routes(db)
     finance.account_id(db,"income","Sales returns")
     finance.account_id(db,"expense","Purchase returns")
     if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
@@ -203,6 +210,14 @@ def migrate_pricing_and_drawers(db):
         ALTER TABLE staff_groups ADD COLUMN IF NOT EXISTS cash_routes TEXT NOT NULL DEFAULT '{}';
         ALTER TABLE orders ADD COLUMN IF NOT EXISTS sale_price_basis TEXT NOT NULL DEFAULT 'sale_1';
         DROP INDEX IF EXISTS single_cash_drawer;
+    """)
+
+
+def migrate_cash_routes(db):
+    db.executescript("""
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS sale_channel TEXT NOT NULL DEFAULT 'cash_sale';
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS credit_cash_account_id INTEGER REFERENCES cash_accounts(id);
+        ALTER TABLE staff_groups ADD COLUMN IF NOT EXISTS cash_route_remarks TEXT NOT NULL DEFAULT '';
     """)
 
 
@@ -507,14 +522,17 @@ def ledger(db, kind, category, description, amount, source=None, reference=None,
     return finance.post_entry(db,account,description,amount,now(),source,reference,method=method,cash_account=cash_account)
 
 
-def cash_destination(db, data, method, route=None):
+def cash_destination(db, data, method, route=None, fallback_drawer=None):
     bank = data.get("bank_id")
-    drawer = data.get("_cash_routes",{}).get(route) if route is not None else None
+    drawer = data.get("_cash_routes",{}).get(route,fallback_drawer)
     return treasury.destination(db,method,integer(bank) if bank not in (None,"") else None,drawer)
 
 
 def create_order(db, data):
     customer = contact_id(db,data["customer_id"],"customer") if data.get("customer_id") else None
+    channel = data.get("sale_channel","cash_sale")
+    if channel not in ("cash_sale","point_of_sale"):
+        raise ValueError("Choose Cash Sale or Point of Sale.")
     quantities = defaultdict(int)
     quoted_prices = {}
     for line in line_items(data):
@@ -544,9 +562,9 @@ def create_order(db, data):
         price = base-apply_percentage(base,data.get("_discount_rate",0))
         total += quantity * price
         entries.append((product_id,quantity,price))
-    order_id = db.execute("""INSERT INTO orders(customer_id,status,created,total,notes,discount_rate,sale_price_basis)
-                          VALUES (?,?,?,?,?,?,?)""",
-                          (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis)).lastrowid
+    order_id = db.execute("""INSERT INTO orders(customer_id,status,created,total,notes,discount_rate,sale_price_basis,sale_channel)
+                          VALUES (?,?,?,?,?,?,?,?)""",
+                          (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis,channel)).lastrowid
     db.executemany("INSERT INTO order_lines VALUES (?,?,?,?)", [(order_id,*line) for line in entries])
     for product_id, quantity, _price in entries:
         reserve_batches(db,order_id,product_id,quantity)
@@ -576,9 +594,10 @@ def change_order(db, data):
             db.execute("UPDATE order_batches SET unit_cost=? WHERE order_id=? AND batch_id=?",
                        (batch["cost"],identifier,batch["batch_id"]))
         stamp = now()
-        cash_account = cash_destination(db,data,payment,"cash_sale") if paid else None
-        db.execute("UPDATE orders SET status=?,payment=?,completed_at=?,paid_at=?,cash_account_id=? WHERE id=?",
-                   (action,payment,stamp,stamp if paid else None,cash_account,identifier))
+        cash_account = cash_destination(db,data,payment,order["sale_channel"]) if paid else None
+        credit_drawer = data.get("_cash_routes",{}).get("credit_sale") if not paid else None
+        db.execute("""UPDATE orders SET status=?,payment=?,completed_at=?,paid_at=?,cash_account_id=?,credit_cash_account_id=?
+                    WHERE id=?""",(action,payment,stamp,stamp if paid else None,cash_account,credit_drawer,identifier))
         if paid:
             if order["customer_id"] is not None:
                 finance.settlement(db,"customer",identifier,order["total"],payment,stamp,cash_account)
@@ -697,7 +716,8 @@ def receive_purchase(db, data):
         total += line["total"]
     db.execute("UPDATE purchases SET total=? WHERE id=?",(total,identifier))
     if data.get("paid") is True and total:
-        pay_purchase(db,{"id":identifier,"method":data.get("method",""),"bank_id":data.get("bank_id")})
+        pay_purchase(db,{"id":identifier,"method":data.get("method",""),"bank_id":data.get("bank_id"),
+                         "_cash_routes":data.get("_cash_routes",{})})
     if draft_id is not None:
         db.execute("DELETE FROM purchase_drafts WHERE id=?",(draft_id,))
     return identifier
@@ -717,7 +737,7 @@ def pay_purchase(db, data):
     method = data.get("method","")
     if method and method not in finance.PAYMENT_METHODS:
         raise ValueError("Choose a valid payment method.")
-    cash_account = cash_destination(db,data,method)
+    cash_account = cash_destination(db,data,method,"payment_transaction")
     stamp = now()
     payment_id = finance.settlement(db,"supplier",identifier,amount,method,stamp,cash_account)
     if amount == remaining:
@@ -739,7 +759,7 @@ def pay_customer(db, data):
     method = data.get("method")
     if method not in finance.PAYMENT_METHODS:
         raise ValueError("Choose a valid payment method.")
-    cash_account = cash_destination(db,data,method,"credit_receipt")
+    cash_account = cash_destination(db,data,method,"receipt_transaction",order["credit_cash_account_id"])
     stamp = now()
     payment_id = finance.settlement(db,"customer",identifier,amount,method,stamp,cash_account)
     if amount == remaining:
@@ -802,7 +822,7 @@ def refund_invoice_return(db, data):
     method = data.get("method")
     if method not in finance.PAYMENT_METHODS:
         raise ValueError("Choose a valid refund payment method.")
-    route = None
+    route = "receipt_transaction"
     if kind == "sale":
         order = db.execute("SELECT payment FROM orders WHERE id=?",(identifier,)).fetchone()
         route = "credit_return" if order and order["payment"] == "On account" else "cash_return"
@@ -1038,7 +1058,8 @@ def add_entry(db, data):
     method = data.get("method","Cash")
     if method not in finance.PAYMENT_METHODS:
         raise ValueError("Choose a valid payment method.")
-    cash_account = cash_destination(db,data,method)
+    route = "payment_transaction" if kind == "expense" or amount < 0 else "receipt_transaction"
+    cash_account = cash_destination(db,data,method,route)
     return finance.post_entry(db,account,clean(data,"description"),amount,now(),method=method,cash_account=cash_account)
 
 
@@ -1073,7 +1094,10 @@ def save_staff_group(db, data):
     if not bases and (role == "admin" or "orders" in rights):
         raise ValueError("Allow at least one pricing method for staff who enter sales.")
     routes = data.get("cash_routes",previous["cash_routes"] if previous else {})
-    if not isinstance(routes,dict) or any(key not in treasury.CASH_ROUTES for key in routes):
+    if not isinstance(routes,dict):
+        raise ValueError("Choose a valid cash transaction type.")
+    routes = treasury.normalize_cash_routes(routes)
+    if any(key not in treasury.CASH_ROUTES for key in routes):
         raise ValueError("Choose a valid cash transaction type.")
     validated_routes = {}
     for route,value in routes.items():
@@ -1083,11 +1107,14 @@ def save_staff_group(db, data):
         if account["kind"] != "cash":
             raise ValueError("Choose a cash drawer for each cash transaction.")
         validated_routes[route] = account["id"]
-    fields = (name,role,",".join(sorted(set(rights))),limit,json.dumps(list(dict.fromkeys(bases))),json.dumps(validated_routes))
+    if "receipt_transaction" in validated_routes:
+        validated_routes["credit_receipt"] = validated_routes["receipt_transaction"]
+    remarks = clean(data,"cash_route_remarks",False) if "cash_route_remarks" in data else previous["cash_route_remarks"] if previous else ""
+    fields = (name,role,",".join(sorted(set(rights))),limit,json.dumps(list(dict.fromkeys(bases))),json.dumps(validated_routes),remarks)
     if identifier is None:
-        return db.execute("""INSERT INTO staff_groups(name,role,rights,discount_limit,sale_price_bases,cash_routes)
-                            VALUES (?,?,?,?,?,?)""",fields).lastrowid
-    db.execute("""UPDATE staff_groups SET name=?,role=?,rights=?,discount_limit=?,sale_price_bases=?,cash_routes=? WHERE id=?""",
+        return db.execute("""INSERT INTO staff_groups(name,role,rights,discount_limit,sale_price_bases,cash_routes,cash_route_remarks)
+                            VALUES (?,?,?,?,?,?,?)""",fields).lastrowid
+    db.execute("""UPDATE staff_groups SET name=?,role=?,rights=?,discount_limit=?,sale_price_bases=?,cash_routes=?,cash_route_remarks=? WHERE id=?""",
                (*fields,identifier))
     return identifier
 
@@ -1143,7 +1170,8 @@ def post_voucher(db, data):
     if db.execute("SELECT 1 FROM ledger WHERE voucher_key=?",(request_key,)).fetchone():
         raise accounts.AccountError("This cash voucher was already posted.",409)
     identifier = add_entry(db,dict(kind=voucher["kind"],account_id=voucher["account_id"],direction=voucher["direction"],
-                                amount=data.get("amount"),description=clean(data,"description"),method="Cash"))
+                                amount=data.get("amount"),description=clean(data,"description"),method="Cash",
+                                _cash_routes=data.get("_cash_routes",{})))
     db.execute("UPDATE ledger SET voucher_key=? WHERE id=?",(request_key,identifier))
     return identifier
 

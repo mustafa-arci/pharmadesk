@@ -40,11 +40,21 @@ def balances(db):
 
 
 CASH_ROUTES = {
-    "cash_sale": "Cash sale",
-    "cash_return": "Cash sale refund",
-    "credit_receipt": "Credit sale collection",
-    "credit_return": "Credit sale refund",
+    "cash_sale": "Cash Sale",
+    "cash_return": "Cash Sale Return",
+    "credit_sale": "Credit Sale",
+    "receipt_transaction": "Receipt Transaction",
+    "payment_transaction": "Payment Transaction",
+    "point_of_sale": "Point of Sale",
+    "credit_return": "Credit Sale Return",
 }
+
+
+def normalize_cash_routes(routes):
+    result = dict(routes)
+    if "credit_receipt" in result:
+        result.setdefault("receipt_transaction",result.pop("credit_receipt"))
+    return result
 
 
 def destination(db, method, bank_id=None, drawer_id=None):

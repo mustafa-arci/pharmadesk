@@ -1106,6 +1106,7 @@ function orderForm(productId) {
   const bases = data.sale_price_bases||[];
   modal('New sale','Enter the medicines and send the order to the stockroom.',`
     <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
+    <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
     ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
     <div class="section-label">Order items</div>${productList(available)}<div id="lines"></div>
     ${btn('Add item','plus',action('add-line'),'small')}
@@ -2110,10 +2111,12 @@ function staffGroupForm(id) {
     <fieldset id="group-pricing"><legend>Sale pricing permissions</legend>
       ${Object.entries(data.price_rule_options).map(([key,label])=>`<label class="return-restock"><input type="checkbox" name="sale_price_bases" value="${key}" ${initialPrices.includes(key)?'checked':''}> ${esc(label)}</label>`).join('')}
       <label>Default pricing method<select name="default_price_basis"></select></label></fieldset>
-    <fieldset id="group-cash-routes"><legend>Cash accounts by transaction</legend><div class="form-grid">
+    <fieldset id="group-cash-routes"><legend>Cash accounts by module</legend>
+      ${textField('cash_route_remarks','Remarks',group?.cash_route_remarks,'maxlength="250"')}
+      <div class="form-grid">
       ${Object.entries(data.cash_route_options).map(([key,label])=>`<label>${esc(label)}<select name="cash_${key}">${option('','Default cash drawer')}
         ${drawers.map(drawer=>option(drawer.id,drawer.name,drawer.id===group?.cash_routes?.[key])).join('')}</select></label>`).join('')}
-    </div></fieldset>`,form=>{
+    </div><small class="form-help">Routes apply when a group member posts a cash transaction. A credit sale sets the default drawer for later collection.</small></fieldset>`,form=>{
       const fields=formData(form);
       const choices=new FormData(form);
       const rights=choices.getAll('rights');
@@ -2148,9 +2151,6 @@ function staffGroupForm(id) {
     }
     form.querySelector('#group-actions').onchange=updateDiscountField;
     updateDiscountField();
-    const routes=form.querySelector('#group-cash-routes');
-    routes.hidden=!['admin','cashier'].includes(role);
-    routes.disabled=routes.hidden;
   }
   form.elements.role.addEventListener('change',updatePermissions);
   updatePermissions();

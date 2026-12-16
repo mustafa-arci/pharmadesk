@@ -5,6 +5,8 @@ import re
 import secrets
 import time
 
+import treasury
+
 ROLES = {
     "admin": "Administrator",
     "sales": "Sales agent",
@@ -119,7 +121,7 @@ def group_record(row):
     record = dict(row)
     record["rights"] = record["rights"].split(",") if record["rights"] else []
     record["sale_price_bases"] = json.loads(record["sale_price_bases"])
-    record["cash_routes"] = json.loads(record["cash_routes"])
+    record["cash_routes"] = treasury.normalize_cash_routes(json.loads(record["cash_routes"]))
     return record
 
 
