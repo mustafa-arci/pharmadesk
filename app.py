@@ -1,8 +1,8 @@
 import csv
+import hmac
 import io
 import json
 import os
-import sqlite3
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -13,15 +13,16 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import accounts
+import db as database
 import audit
 import branding
 import finance
 import reports
 import returns
+import saas
 import treasury
 
 ROOT = Path(__file__).resolve().parent
-DB = os.environ.get("PHARMACY_DB", str(ROOT / "pharmacy.sqlite3"))
 PAKISTAN = ZoneInfo("Asia/Karachi")
 
 
@@ -33,92 +34,112 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-def connect():
-    db = sqlite3.connect(DB, timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    return db
+SCHEMA_VERSION = "postgres_schema_1"
+
+
+def connect(schema):
+    return database.connect(schema)
 
 
 def records(db, sql, args=()):
     return [dict(row) for row in db.execute(sql, args)]
 
 
-def initialize():
-    with connect() as db:
-        db.executescript("""
-        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS contacts(
-            id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
-            phone TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '');
-        CREATE TABLE IF NOT EXISTS products(
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            category TEXT NOT NULL, unit TEXT NOT NULL, price INTEGER NOT NULL, reorder INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS inventory_categories(
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE);
-        CREATE TABLE IF NOT EXISTS batches(
-            id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
-            lot TEXT NOT NULL COLLATE NOCASE, expiry TEXT NOT NULL, cost INTEGER NOT NULL,
-            quantity INTEGER NOT NULL CHECK(quantity >= 0), UNIQUE(product_id,lot));
-        CREATE TABLE IF NOT EXISTS orders(
-            id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES contacts(id), status TEXT NOT NULL,
-            created TEXT NOT NULL, paid_at TEXT, payment TEXT, total INTEGER NOT NULL, notes TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS order_lines(
-            order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
-            quantity INTEGER NOT NULL, price INTEGER NOT NULL, PRIMARY KEY(order_id,product_id));
-        CREATE TABLE IF NOT EXISTS order_batches(
-            order_id INTEGER NOT NULL REFERENCES orders(id), batch_id INTEGER NOT NULL REFERENCES batches(id),
-            quantity INTEGER NOT NULL CHECK(quantity > 0), PRIMARY KEY(order_id,batch_id));
-        CREATE TABLE IF NOT EXISTS purchases(
-            id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES contacts(id),
-            invoice TEXT NOT NULL, created TEXT NOT NULL, total INTEGER NOT NULL, UNIQUE(supplier_id,invoice));
-        CREATE TABLE IF NOT EXISTS purchase_lines(
-            purchase_id INTEGER NOT NULL REFERENCES purchases(id), batch_id INTEGER NOT NULL REFERENCES batches(id),
-            quantity INTEGER NOT NULL, cost INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS ledger(
-            id INTEGER PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL,
-            amount INTEGER NOT NULL, created TEXT NOT NULL, source TEXT, reference INTEGER,
-            UNIQUE(source,reference));
-        CREATE TABLE IF NOT EXISTS adjustments(
-            id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL REFERENCES batches(id),
-            change INTEGER NOT NULL, reason TEXT NOT NULL, created TEXT NOT NULL);
-        """)
-        accounts.initialize(db)
-        finance.create_tables(db)
-        treasury.create_tables(db)
-        audit.create_tables(db)
-        db.execute("""CREATE TABLE IF NOT EXISTS order_activity(
-                   order_id INTEGER NOT NULL REFERENCES orders(id), status TEXT NOT NULL,
-                   staff_id INTEGER NOT NULL REFERENCES staff_users(id), created TEXT NOT NULL,
-                   PRIMARY KEY(order_id,status))""")
+def initialize(schema):
+    """Create or upgrade one pharmacy's tables."""
+    with connect(schema) as db:
         db.execute("BEGIN IMMEDIATE")
-        branding.initialize(db)
-        if not db.execute("SELECT 1 FROM settings WHERE key='initialized'").fetchone():
-            db.execute("INSERT INTO settings VALUES ('initialized')")
-            if os.environ.get("PHARMACY_DEMO", "1") == "1":
-                seed(db)
-        if not db.execute("SELECT 1 FROM settings WHERE key='batch_allocations'").fetchone():
-            active_lines = records(db, """SELECT l.* FROM order_lines l JOIN orders o ON o.id=l.order_id
-                                        WHERE o.status IN ('picking','ready') ORDER BY o.id""")
-            for line in active_lines:
-                reserve_batches(db, line["order_id"], line["product_id"], line["quantity"])
-            db.execute("INSERT INTO settings VALUES ('batch_allocations')")
-        if not db.execute("SELECT 1 FROM settings WHERE key='purchase_payments'").fetchone():
-            db.execute("ALTER TABLE purchases ADD COLUMN paid_at TEXT")
-            db.execute("UPDATE purchases SET paid_at=created")
-            db.execute("INSERT INTO settings VALUES ('purchase_payments')")
-        finance.migrate(db)
-        treasury.migrate(db)
-        audit.migrate(db)
-        audit.create_invoice_origins(db)
-        returns.initialize(db)
-        finance.account_id(db,"income","Sales returns")
-        finance.account_id(db,"expense","Purchase returns")
-        if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
-            for product in db.execute("SELECT id,category FROM products ORDER BY id").fetchall():
-                category = inventory_category(db,product["category"])
-                db.execute("UPDATE products SET category=? WHERE id=?",(category["name"],product["id"]))
-            db.execute("INSERT INTO settings VALUES ('inventory_categories')")
+        build_schema(db)
+
+
+_ready_schemas = set()
+
+
+def ensure_schema(schema):
+    if schema not in _ready_schemas:
+        initialize(schema)
+        _ready_schemas.add(schema)
+
+
+def build_schema(db):
+    """Create or upgrade the pharmacy tables in the connection's current schema (inside its transaction)."""
+    ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
+    if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
+        return
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS contacts(
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+        phone TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS products(
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        category TEXT NOT NULL, unit TEXT NOT NULL, price INTEGER NOT NULL, reorder INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS inventory_categories(
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE);
+    CREATE TABLE IF NOT EXISTS batches(
+        id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
+        lot TEXT NOT NULL COLLATE NOCASE, expiry TEXT NOT NULL, cost INTEGER NOT NULL,
+        quantity INTEGER NOT NULL CHECK(quantity >= 0), UNIQUE(product_id,lot));
+    CREATE TABLE IF NOT EXISTS orders(
+        id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES contacts(id), status TEXT NOT NULL,
+        created TEXT NOT NULL, paid_at TEXT, payment TEXT, total INTEGER NOT NULL, notes TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS order_lines(
+        order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
+        quantity INTEGER NOT NULL, price INTEGER NOT NULL, PRIMARY KEY(order_id,product_id));
+    CREATE TABLE IF NOT EXISTS order_batches(
+        order_id INTEGER NOT NULL REFERENCES orders(id), batch_id INTEGER NOT NULL REFERENCES batches(id),
+        quantity INTEGER NOT NULL CHECK(quantity > 0), PRIMARY KEY(order_id,batch_id));
+    CREATE TABLE IF NOT EXISTS purchases(
+        id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES contacts(id),
+        invoice TEXT NOT NULL, created TEXT NOT NULL, total INTEGER NOT NULL, UNIQUE(supplier_id,invoice));
+    CREATE TABLE IF NOT EXISTS purchase_lines(
+        id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id), batch_id INTEGER NOT NULL REFERENCES batches(id),
+        quantity INTEGER NOT NULL, cost INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS ledger(
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL,
+        amount INTEGER NOT NULL, created TEXT NOT NULL, source TEXT, reference INTEGER,
+        UNIQUE(source,reference));
+    CREATE TABLE IF NOT EXISTS adjustments(
+        id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL REFERENCES batches(id),
+        change INTEGER NOT NULL, reason TEXT NOT NULL, created TEXT NOT NULL);
+    """)
+    accounts.initialize(db)
+    finance.create_tables(db)
+    treasury.create_tables(db)
+    audit.create_tables(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS order_activity(
+               order_id INTEGER NOT NULL REFERENCES orders(id), status TEXT NOT NULL, seq INTEGER PRIMARY KEY,
+               staff_id INTEGER NOT NULL REFERENCES staff_users(id), created TEXT NOT NULL,
+               UNIQUE(order_id,status))""")
+    branding.initialize(db)
+    if not db.execute("SELECT 1 FROM settings WHERE key='initialized'").fetchone():
+        db.execute("INSERT INTO settings VALUES ('initialized')")
+        if os.environ.get("PHARMACY_DEMO", "1") == "1":
+            seed(db)
+    if not db.execute("SELECT 1 FROM settings WHERE key='batch_allocations'").fetchone():
+        active_lines = records(db, """SELECT l.* FROM order_lines l JOIN orders o ON o.id=l.order_id
+                                    WHERE o.status IN ('picking','ready') ORDER BY o.id""")
+        for line in active_lines:
+            reserve_batches(db, line["order_id"], line["product_id"], line["quantity"])
+        db.execute("INSERT INTO settings VALUES ('batch_allocations')")
+    if not db.execute("SELECT 1 FROM settings WHERE key='purchase_payments'").fetchone():
+        db.execute("ALTER TABLE purchases ADD COLUMN paid_at TEXT")
+        db.execute("UPDATE purchases SET paid_at=created")
+        db.execute("INSERT INTO settings VALUES ('purchase_payments')")
+    finance.migrate(db)
+    treasury.migrate(db)
+    audit.migrate(db)
+    audit.create_invoice_origins(db)
+    returns.initialize(db)
+    finance.account_id(db,"income","Sales returns")
+    finance.account_id(db,"expense","Purchase returns")
+    if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
+        for product in db.execute("SELECT id,category FROM products ORDER BY id").fetchall():
+            category = inventory_category(db,product["category"])
+            db.execute("UPDATE products SET category=? WHERE id=?",(category["name"],product["id"]))
+        db.execute("INSERT INTO settings VALUES ('inventory_categories')")
+    database.reset_identity_sequences(db)
+    db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
 
 
 def seed(db):
@@ -192,7 +213,7 @@ def inventory_products(db):
 def state(db):
     products = inventory_products(db)
     orders = records(db, """SELECT o.*, COALESCE(c.name,'Walk-in customer') customer,b.name bank,i.entered_by,
-                        MAX(COALESCE(v.balance,0),0) due,MAX(-COALESCE(v.balance,0),0) refund_due,
+                        GREATEST(COALESCE(v.balance,0),0) due,GREATEST(-COALESCE(v.balance,0),0) refund_due,
                         COALESCE(v.returned,0) returned,COALESCE(v.net,o.total) net_total
                         FROM orders o LEFT JOIN contacts c ON o.customer_id=c.id
                         LEFT JOIN invoice_balances v ON v.kind='sale' AND v.document_id=o.id
@@ -211,7 +232,7 @@ def state(db):
         order["lines"] = lines[order["id"]]
         order["batches"] = allocations[order["id"]]
     purchases = records(db, """SELECT pu.*, c.name supplier,v.paid amount_paid,i.entered_by,
-                         MAX(v.balance,0) due,MAX(-v.balance,0) refund_due,v.returned,v.net net_total FROM purchases pu
+                         GREATEST(v.balance,0) due,GREATEST(-v.balance,0) refund_due,v.returned,v.net net_total FROM purchases pu
                          JOIN contacts c ON pu.supplier_id=c.id JOIN invoice_balances v ON v.kind='purchase' AND v.document_id=pu.id
                          LEFT JOIN invoice_origins i ON i.kind='purchase' AND i.invoice_id=pu.id
                          ORDER BY pu.id DESC""")
@@ -288,7 +309,7 @@ def staff_state(db, user):
             for batch in result["batches"]
         ] if role == "stockroom" else []
     activity = defaultdict(list)
-    for entry in records(db, """SELECT order_id,status,created,staff_name name FROM order_activity ORDER BY created,rowid"""):
+    for entry in records(db, """SELECT order_id,status,created,staff_name name FROM order_activity ORDER BY created,seq"""):
         activity[entry["order_id"]].append(entry)
     for entry in records(db, """SELECT entity_id,created,staff_name name,details,'receipt' status
                               FROM activity_log WHERE entity='sale' AND action='Received customer payment' ORDER BY id"""):
@@ -576,8 +597,33 @@ def save_contact(db, data):
 
 
 def product_fields(data):
-    return (clean(data,"name"),clean(data,"sku"),clean(data,"category"),clean(data,"unit"),
+    return (clean(data,"name"),clean(data,"sku",False),clean(data,"category"),clean(data,"unit"),
             money(data.get("price")),integer(data.get("reorder"),0))
+
+
+# Generated barcodes are EAN-13 codes in the GS1 "200" in-store prefix, which is reserved
+# for numbers a retailer assigns itself, so they never clash with manufacturer barcodes.
+BARCODE_PREFIX = "200"
+
+
+def ean13_check_digit(digits):
+    total = sum(int(digit) * (3 if index % 2 else 1) for index, digit in enumerate(digits))
+    return str((10 - total % 10) % 10)
+
+
+def next_barcode(db):
+    latest = db.execute("""SELECT MAX(substr(sku,4,9)) FROM products
+                           WHERE sku ~ ?""",(f"^{BARCODE_PREFIX}[0-9]{{10}}$",)).fetchone()[0]
+    number = int(latest or 0) + 1
+    if number > 999_999_999:
+        raise ValueError("No generated barcodes remain. Enter a barcode for this product.")
+    body = f"{BARCODE_PREFIX}{number:09d}"
+    return body + ean13_check_digit(body)
+
+
+def with_barcode(db, fields):
+    name,sku,category,unit,price,reorder = fields
+    return name,sku or next_barcode(db),category,unit,price,reorder
 
 
 def inventory_category(db, name, create=False):
@@ -605,7 +651,7 @@ def insert_product(db, fields):
 
 
 def save_product(db, data):
-    fields = categorize_product(db,product_fields(data))
+    fields = with_barcode(db,categorize_product(db,product_fields(data)))
     if data.get("id"):
         identifier = product_row(db,data["id"])["id"]
         db.execute("UPDATE products SET name=?,sku=?,category=?,unit=?,price=?,reorder=? WHERE id=?",(*fields,identifier))
@@ -648,11 +694,12 @@ def read_product_import(db, source):
             entry["reorder"] = entry.get("reorder") or "10"
             fields = product_fields(entry)
             sku = fields[1].lower()
-            if sku in existing:
+            if sku and sku in existing:
                 raise ValueError(f"SKU {fields[1]} already exists.")
             if sku in seen:
                 raise ValueError(f"SKU {fields[1]} appears more than once in the file.")
-            seen.add(sku)
+            if sku:
+                seen.add(sku)
             batch = None
             if any(entry.get(key) for key in PRODUCT_IMPORT_BATCH):
                 if not all(entry.get(key) for key in PRODUCT_IMPORT_BATCH):
@@ -690,7 +737,7 @@ def import_products(db, data, actor=None):
         return result, (400 if issues and mode == "import" else 200)
     stamp = now()
     for fields, batch in products:
-        fields = categorize_product(db,fields)
+        fields = with_barcode(db,categorize_product(db,fields))
         product_id = insert_product(db,fields)
         if batch:
             batch_id = db.execute("INSERT INTO batches(product_id,lot,expiry,cost,quantity) VALUES (?,?,?,?,?)",
@@ -817,7 +864,8 @@ def audit_change(db, user, path, identifier, data):
         audit.log(db,user,stamp,action,kind,identifier,reference,detail)
         return
     if path == "/api/products":
-        event = ("Updated product" if data.get("id") else "Added product","product",data["sku"],
+        sku = db.execute("SELECT sku FROM products WHERE id=?",(identifier,)).fetchone()[0]
+        event = ("Updated product" if data.get("id") else "Added product","product",sku,
                  f"{data['name']} · {data['category']}")
     elif path == "/api/inventory-categories":
         event = ("Added inventory category","inventory category",data["name"],"")
@@ -873,6 +921,70 @@ ACTIONS = {"/api/orders":create_order,"/api/order-status":change_order,"/api/pur
            "/api/invoice-returns":create_invoice_return,"/api/invoice-refunds":refund_invoice_return,
            "/api/banks":add_bank,"/api/cash-opening":set_opening_balance,"/api/cash-transfer":transfer_funds}
 ACCOUNT_ROUTES = {"/api/setup","/api/login","/api/logout","/api/password","/api/users"}
+# Which plan modules each page, write action and report needs (see saas.MODULES).
+PAGE_MODULES = {"purchases":{"purchases"},"suppliers":{"purchases"},"finance":{"finance"},
+                "reports":{"reports","profit_loss"},"activity":{"activity"}}  # any one of these
+POST_MODULES = {"/api/purchases":"purchases","/api/purchase-payment":"purchases","/api/ledger":"finance",
+                "/api/finance-accounts":"finance","/api/banks":"finance","/api/cash-opening":"finance",
+                "/api/cash-transfer":"finance","/api/invoice-returns":"returns","/api/invoice-refunds":"returns",
+                "/api/product-import":"import"}
+REPORT_MODULES = {"sales":("reports",),"inventory":("reports",),"purchases":("reports","purchases"),
+                  "sales-returns":("reports","returns"),"purchase-returns":("reports","purchases","returns"),
+                  "profit-loss":("profit_loss",)}  # all of these
+
+
+class ModuleMissing(accounts.AccountError):
+    def __init__(self, tenant, module):
+        provider = tenant["subscription"]["provider"] or "your Pharmadesk provider"
+        super().__init__(f"{saas.module_label(module)} is not included in your plan. Ask {provider} to add it.",403)
+
+
+def require_modules(tenant, modules):
+    for module in modules:
+        if module not in tenant["modules"]:
+            raise ModuleMissing(tenant,module)
+
+
+def allowed_pages(tenant, pages):
+    return [page for page in pages if page not in PAGE_MODULES or PAGE_MODULES[page] & tenant["modules"]]
+
+
+def post_modules(path, data):
+    modules = [POST_MODULES[path]] if path in POST_MODULES else []
+    if path == "/api/contacts" and data.get("kind") == "supplier":
+        modules.append("purchases")
+    return modules
+
+
+LOCKED_MESSAGE = ("Your Pharmadesk subscription has expired. You can still view your records, "
+                  "but sales and changes are paused until payment is received.")
+
+
+def suspended_message(tenant):
+    provider = tenant["subscription"]["provider"] or "your Pharmadesk provider"
+    return f"This pharmacy account is suspended. Contact {provider} to restore access."
+
+
+def add_platform_admin(db, admin, data):
+    identifier = saas.create_admin(db,data)
+    saas.log(db,admin,"Added super admin",None,data["username"].strip().lower())
+    return identifier
+
+
+PLATFORM_POSTS = {
+    "/api/platform/setup":None,"/api/platform/login":None,"/api/platform/logout":None,"/api/platform/password":None,
+    "/api/platform/tenants":lambda db,admin,data:saas.save_tenant(db,admin,data,build_schema),
+    "/api/platform/tenant-status":saas.set_status,
+    "/api/platform/tenant-end-date":saas.set_end_date,
+    "/api/platform/staff-password":saas.reset_staff_password,
+    "/api/platform/plans":saas.save_plan,
+    "/api/platform/payments":saas.record_payment,
+    "/api/platform/payment-void":saas.void_payment,
+    "/api/platform/settings":saas.save_settings,
+    "/api/platform/admins":add_platform_admin,
+    "/api/platform/invoices":saas.create_invoice,
+    "/api/platform/invoice-void":saas.void_invoice,
+}
 PRODUCT_IMPORT_ROUTE = "/api/product-import"
 
 
@@ -902,8 +1014,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control","no-store")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","same-origin")
-        if cookie is not None:
-            self.send_header("Set-Cookie",cookie)
+        for value in ([] if cookie is None else [cookie] if isinstance(cookie,str) else cookie):
+            self.send_header("Set-Cookie",value)
         if filename is not None:
             self.send_header("Content-Disposition",f'attachment; filename="{filename}"')
         self.end_headers()
@@ -912,30 +1024,54 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, data, status=200, cookie=None):
         self.send(json.dumps(data).encode(),"application/json; charset=utf-8",status,cookie)
 
-    def session_token(self):
+    def cookie_value(self, name):
         try:
-            cookie = SimpleCookie(self.headers.get("Cookie","")).get("pharmacy_session")
+            cookie = SimpleCookie(self.headers.get("Cookie","")).get(name)
         except CookieError:
             return ""
-        return cookie.value if cookie and len(cookie.value) == 43 else ""
+        return cookie.value if cookie else ""
 
-    def session_cookie(self, token):
+    def session_token(self, name="pharmacy_session"):
+        value = self.cookie_value(name)
+        return value if len(value) == 43 else ""
+
+    def pharmacy_slug(self):
+        return self.cookie_value("pharmacy_id")
+
+    def secure_flag(self):
         host = self.headers.get("Host","").split(":",1)[0].lower()
         proto = self.headers.get("X-Forwarded-Proto","").split(",",1)[0].strip()
-        secure = "; Secure" if proto == "https" or host.endswith(".preview.chatgpt.site") else ""
-        expires = accounts.SESSION_SECONDS if token else 0
-        return f"pharmacy_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={expires}{secure}"
+        return "; Secure" if proto == "https" or host.endswith(".preview.chatgpt.site") else ""
 
-    def account_request(self, db, path, data):
+    def session_cookie(self, token):
+        expires = accounts.SESSION_SECONDS if token else 0
+        return f"pharmacy_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={expires}{self.secure_flag()}"
+
+    def pharmacy_cookie(self, slug):
+        return f"pharmacy_id={slug}; Path=/; HttpOnly; SameSite=Lax; Max-Age={365*24*3600}{self.secure_flag()}"
+
+    def admin_cookie(self, token):
+        expires = saas.SESSION_SECONDS if token else 0
+        return f"{saas.SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={expires}{self.secure_flag()}"
+
+    def open_tenant(self, db, slug):
+        """Find the pharmacy for this request and pin the connection to its schema."""
+        tenant = saas.tenant_for_request(db,slug)
+        if tenant is not None:
+            ensure_schema(tenant["schema_name"])
+            db.use_schema(tenant["schema_name"])
+        return tenant
+
+    def client_ip(self):
+        forwarded = self.headers.get("X-Forwarded-For","").split(",",1)[0].strip()
+        return forwarded or self.headers.get("X-Real-IP","").strip() or self.client_address[0]
+
+    def account_request(self, db, path, data, tenant):
         token = self.session_token()
         if path == "/api/setup":
-            user_id = accounts.create_administrator(db,data)
-            session = accounts.new_session(db,user_id)
-            user = accounts.current_user(db,session)
-            audit.log(db,user,now(),"Created first administrator","user",user_id,user["username"])
-            return {"id":user_id},200,self.session_cookie(session)
+            raise accounts.AccountError("Pharmacy accounts are created by your Pharmadesk provider.",404)
         if path == "/api/login":
-            user_id, status = accounts.sign_in(db,data,self.client_address[0])
+            user_id, status = accounts.sign_in(db,data,self.client_ip())
             if user_id is None:
                 message = "Too many sign-in attempts. Try again in a few minutes." if status == 429 else "Invalid username or password."
                 return {"error":message},status,None
@@ -943,7 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
             session = accounts.new_session(db,user_id)
             user = accounts.current_user(db,session)
             audit.log(db,user,now(),"Signed in","session",user_id,user["username"])
-            return {"id":user_id},200,self.session_cookie(session)
+            return {"id":user_id},200,[self.session_cookie(session),self.pharmacy_cookie(tenant["slug"])]
         if path == "/api/logout":
             user = accounts.current_user(db,token)
             if user:
@@ -959,7 +1095,13 @@ class Handler(BaseHTTPRequestHandler):
             return {},200,self.session_cookie(session)
         if user["role"] != "admin":
             raise accounts.AccountError("Only administrators can manage staff accounts.",403)
+        if tenant["subscription"]["locked"]:
+            raise accounts.AccountError(LOCKED_MESSAGE,402)
         identifier = accounts.save_user(db,data,user)
+        limit = tenant.get("max_users")
+        if limit and db.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0] > limit:
+            raise accounts.AccountError(f"Your {tenant['plan_name']} plan allows up to {limit} active staff accounts. "
+                                        "Deactivate an account or ask your Pharmadesk provider to upgrade your plan.",403)
         target = db.execute("SELECT username,role,active FROM staff_users WHERE id=?",(identifier,)).fetchone()
         action = "Updated user" if data.get("id") else "Added user"
         detail = accounts.ROLES[target["role"]] + (" · Active" if target["active"] else " · Inactive")
@@ -968,20 +1110,115 @@ class Handler(BaseHTTPRequestHandler):
         audit.log(db,user,now(),action,"user",identifier,target["username"],detail)
         return {"id":identifier},200,None
 
+    def get_module_missing(self, db, tenant, path, query):
+        """The ModuleMissing error for a read the pharmacy's plan does not cover, or None."""
+        params = parse_qs(query)
+        try:
+            if path == "/api/activity":
+                require_modules(tenant,["activity"])
+            elif path == "/api/invoice-returns":
+                require_modules(tenant,["returns"])
+            elif path in ("/api/reports","/api/reports/pdf"):
+                require_modules(tenant,REPORT_MODULES.get(params.get("type",["sales"])[0],("reports",)))
+            elif path == "/api/contact-ledger":
+                contact = db.execute("SELECT kind FROM contacts WHERE id=?",
+                                     (integer(params.get("id",["0"])[0] or "0",0),)).fetchone()
+                if contact and contact["kind"] == "supplier":
+                    require_modules(tenant,["purchases"])
+        except ModuleMissing as error:
+            return error
+        except ValueError:
+            return None
+        return None
+
+    def platform_admin(self, db):
+        admin = saas.current_admin(db,self.session_token(saas.SESSION_COOKIE))
+        if admin is None:
+            raise saas.PlatformError("Sign in to continue.",401)
+        return admin
+
+    def platform_get(self, path, query):
+        params = parse_qs(query)
+        try:
+            with saas.connect() as db:
+                if path == "/api/platform/session":
+                    self.json({"admin":saas.current_admin(db,self.session_token(saas.SESSION_COOKIE)),
+                               "setup_required":saas.setup_needed(db),
+                               "setup_code_required":bool(os.environ.get("PHARMACY_SETUP_CODE"))})
+                    return
+                admin = self.platform_admin(db)
+                if path == "/api/platform/overview":
+                    self.json(saas.overview(db,admin))
+                elif path == "/api/platform/tenant":
+                    self.json(saas.tenant_detail(db,params.get("id",[""])[0]))
+                elif path == "/api/platform/invoice":
+                    self.json(saas.invoice_document(db,params.get("id",[""])[0]))
+                elif path == "/api/platform/activity":
+                    self.json({"activity":saas.activity(db)})
+                else:
+                    self.json({"error":"Page not found."},404)
+        except saas.PlatformError as error:
+            self.json({"error":str(error)},error.status)
+
+    def platform_post(self, path, data):
+        with saas.connect() as db:
+            db.execute("SELECT pg_advisory_xact_lock(727276)")
+            token = self.session_token(saas.SESSION_COOKIE)
+            if path == "/api/platform/setup":
+                admin_id = saas.setup(db,data)
+                self.json({"id":admin_id},200,self.admin_cookie(saas.new_session(db,admin_id)))
+                return
+            if path == "/api/platform/login":
+                self.json({},200,self.admin_cookie(saas.sign_in(db,data,self.client_ip())))
+                return
+            if path == "/api/platform/logout":
+                admin = saas.current_admin(db,token)
+                if admin:
+                    saas.log(db,admin,"Signed out")
+                saas.logout(db,token)
+                self.json({},200,self.admin_cookie(""))
+                return
+            admin = self.platform_admin(db)
+            if path == "/api/platform/password":
+                self.json({},200,self.admin_cookie(saas.change_password(db,admin,data)))
+                return
+            identifier = PLATFORM_POSTS[path](db,admin,data)
+            self.json({"id":identifier})
+
     def do_GET(self):
         url = urlsplit(self.path)
         path = url.path
+        if path.startswith("/api/platform/"):
+            self.platform_get(path,url.query)
+            return
         if path in ("/api/session","/api/state","/api/contact-ledger","/api/activity","/api/reports","/api/reports/pdf",
                     "/api/pharmacy-profile","/api/invoice-returns"):
-            with connect() as db:
+            with database.connect(saas.PLATFORM) as db:
                 db.execute("BEGIN")
+                tenant = self.open_tenant(db,self.pharmacy_slug())
+                if tenant is None:
+                    if path == "/api/session":
+                        self.json({"user":None,"setup_required":False,"pharmacy":None})
+                    else:
+                        self.json({"error":"Sign in to continue."},401)
+                    return
+                subscription = tenant["subscription"]
+                pharmacy = {"slug":tenant["slug"],"name":tenant["name"]}
                 user = accounts.current_user(db,self.session_token())
                 if path == "/api/session":
-                    self.json({"user":user,"setup_required":accounts.setup_needed(db)})
+                    self.json({"user":user,"setup_required":False,"pharmacy":pharmacy,
+                               "subscription":subscription if user else None})
                 elif not user:
                     self.json({"error":"Sign in to continue."},401)
+                elif subscription["state"] == "suspended":
+                    self.json({"error":suspended_message(tenant),"subscription":subscription},403)
                 elif path == "/api/state":
-                    self.json(staff_state(db,user))
+                    result = staff_state(db,user)
+                    result["pages"] = allowed_pages(tenant,result["pages"])
+                    result["modules"] = sorted(tenant["modules"])
+                    self.json(dict(result,subscription=subscription,pharmacy=pharmacy))
+                elif (missing := self.get_module_missing(db,tenant,path,url.query)):
+                    self.json({"error":str(missing)},403)
                 elif path == "/api/pharmacy-profile":
                     self.json(branding.get(db))
                 elif user["role"] != "admin":
@@ -1029,12 +1266,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         assets = {
             "/":("index.html","text/html"),
+            "/superadmin":("admin.html","text/html"),
+            "/admin.js":("admin.js","text/javascript"),
             "/app.js":("app.js","text/javascript"),
             "/style.css":("style.css","text/css"),
             "/print-templates":("print-templates.html","text/html"),
             "/print-layouts.css":("print-layouts.css","text/css"),
             "/print-layouts.js":("print-layouts.js","text/javascript"),
             "/print-samples.js":("print-samples.js","text/javascript"),
+            "/barcode.js":("barcode.js","text/javascript"),
         }
         if path in assets:
             file, mime = assets[path]
@@ -1059,7 +1299,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         action = ACTIONS.get(path)
-        if action is None and path not in ACCOUNT_ROUTES and path != PRODUCT_IMPORT_ROUTE:
+        if action is None and path not in ACCOUNT_ROUTES and path != PRODUCT_IMPORT_ROUTE and path not in PLATFORM_POSTS:
             self.json({"error":"Page not found."},404)
             return
         if self.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -1076,14 +1316,31 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data,dict):
                 raise ValueError("Request must contain an object.")
-            with connect() as db:
+            if path in PLATFORM_POSTS:
+                self.platform_post(path,data)
+                return
+            with database.connect(saas.PLATFORM) as db:
+                db.execute("BEGIN")
+                tenant = self.open_tenant(db,data.get("pharmacy") if path == "/api/login" else self.pharmacy_slug())
+                if tenant is None:
+                    if path == "/api/login":
+                        raise accounts.AccountError("No pharmacy uses that pharmacy ID. Check it and try again.",404)
+                    if path == "/api/logout":
+                        self.json({},200,self.session_cookie(""))
+                        return
+                    raise accounts.AccountError("Sign in to continue.",401)
+                if tenant["subscription"]["state"] == "suspended" and path != "/api/logout":
+                    raise accounts.AccountError(suspended_message(tenant),403)
                 db.execute("BEGIN IMMEDIATE")
                 if path in ACCOUNT_ROUTES:
-                    result, status, cookie = self.account_request(db,path,data)
+                    result, status, cookie = self.account_request(db,path,data,tenant)
                 else:
                     user = accounts.current_user(db,self.session_token())
                     if not user:
                         raise accounts.AccountError("Sign in to continue.",401)
+                    if tenant["subscription"]["locked"]:
+                        raise accounts.AccountError(LOCKED_MESSAGE,402)
+                    require_modules(tenant,post_modules(path,data))
                     if not can_update(db,path,data,user["role"]):
                         raise accounts.AccountError("Your role does not have permission for this action.",403)
                     if path == PRODUCT_IMPORT_ROUTE:
@@ -1096,14 +1353,14 @@ class Handler(BaseHTTPRequestHandler):
                         audit_change(db,user,path,identifier,data)
                         result, status, cookie = {"id":identifier},200,None
             self.json(result,status,cookie)
-        except accounts.AccountError as error:
+        except (accounts.AccountError, saas.PlatformError) as error:
             self.json({"error":str(error)},error.status)
         except (ValueError, TypeError) as error:
             self.json({"error":str(error)},400)
-        except sqlite3.IntegrityError:
+        except database.IntegrityError:
             self.json({"error":"That SKU or supplier invoice already exists, or the record no longer exists."},409)
 
 
 if __name__ == "__main__":
-    initialize()
+    saas.initialize()
     ThreadingHTTPServer((os.environ.get("PHARMACY_BIND","127.0.0.1"),int(os.environ.get("PORT","3000"))),Handler).serve_forever()

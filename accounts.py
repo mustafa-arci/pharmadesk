@@ -160,7 +160,7 @@ def sign_in(db, data, client):
     if not password_matches(data.get("password"),user["password_hash"] if user else dummy) or not user or not user["active"]:
         for key, _ in keys:
             db.execute("""INSERT INTO login_failures VALUES (?,1,?)
-                       ON CONFLICT(username) DO UPDATE SET failures=failures+1""", (key,stamp+300))
+                       ON CONFLICT(username) DO UPDATE SET failures=login_failures.failures+1""", (key,stamp+300))
         return None,401
     db.execute("DELETE FROM login_failures WHERE username=?", (keys[0][0],))
     return user["id"],200

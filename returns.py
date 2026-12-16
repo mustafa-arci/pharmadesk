@@ -2,14 +2,6 @@ from collections import Counter
 
 
 def initialize(db):
-    if "id" not in {row["name"] for row in db.execute("PRAGMA table_info(purchase_lines)")}:
-        db.execute("ALTER TABLE purchase_lines RENAME TO purchase_lines_original")
-        db.execute("""CREATE TABLE purchase_lines(
-            id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id),
-            batch_id INTEGER NOT NULL REFERENCES batches(id), quantity INTEGER NOT NULL, cost INTEGER NOT NULL)""")
-        db.execute("""INSERT INTO purchase_lines(id,purchase_id,batch_id,quantity,cost)
-                      SELECT rowid,purchase_id,batch_id,quantity,cost FROM purchase_lines_original""")
-        db.execute("DROP TABLE purchase_lines_original")
     db.execute("""CREATE TABLE IF NOT EXISTS invoice_returns(
         id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id), purchase_id INTEGER REFERENCES purchases(id),
         total INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL, created TEXT NOT NULL, request_key TEXT UNIQUE,

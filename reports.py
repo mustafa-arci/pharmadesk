@@ -3,7 +3,8 @@ from datetime import date, timedelta
 
 INTERVALS = ("day", "week", "month")
 RETURN_REPORTS = ("sales-returns", "purchase-returns")
-REPORTS = ("sales", "purchases", "inventory", *RETURN_REPORTS)
+PROFIT_LOSS = "profit-loss"
+REPORTS = ("sales", "purchases", "inventory", *RETURN_REPORTS, PROFIT_LOSS)
 PAGE_SIZE = 75
 
 
@@ -47,7 +48,7 @@ def invoice_lines(db, kind, start, end, item, contact):
         if item:
             conditions.append("l.product_id=?")
             args.append(item)
-        sql = """SELECT o.id invoice_id,printf('SO-%04d',o.id) reference,o.completed_at occurred,
+        sql = """SELECT o.id invoice_id,'SO-'||lpad(o.id::TEXT,GREATEST(4,length(o.id::TEXT)),'0') reference,o.completed_at occurred,
                  COALESCE(c.name,'Walk-in customer') counterparty,p.id item_id,p.name item,p.sku,
                  l.quantity,l.price unit_price,l.quantity*l.price total,i.entered_by,NULL batch
                  FROM orders o JOIN order_lines l ON l.order_id=o.id JOIN products p ON p.id=l.product_id
@@ -101,8 +102,8 @@ def return_events(db, kind, start, end, item, contact):
     table = "orders" if sale else "purchases"
     link = "order_id" if sale else "purchase_id"
     party = "customer_id" if sale else "supplier_id"
-    invoice_ref = "printf('SO-%04d',o.id)" if sale else "o.invoice"
-    return_ref = "printf('SR-%04d',e.id)" if sale else "printf('PR-%04d',e.id)"
+    invoice_ref = "'SO-'||lpad(o.id::TEXT,GREATEST(4,length(o.id::TEXT)),'0')" if sale else "o.invoice"
+    return_ref = "'SR-'||lpad(e.id::TEXT,GREATEST(4,length(e.id::TEXT)),'0')" if sale else "'PR-'||lpad(e.id::TEXT,GREATEST(4,length(e.id::TEXT)),'0')"
     origin = "sale" if sale else "purchase"
     invoice_join = f"""JOIN {table} o ON o.id=e.{link}
                       LEFT JOIN contacts c ON c.id=o.{party}
@@ -130,7 +131,7 @@ def return_events(db, kind, start, end, item, contact):
         LEFT JOIN activity_log a ON a.entity='invoice return' AND a.entity_id=e.id
         WHERE {where}{return_item}
         UNION ALL
-        SELECT 'refund',e.id,0,e.created,printf('RF-%04d',e.id),o.id,{invoice_ref},
+        SELECT 'refund',e.id,0,e.created,'RF-'||lpad(e.id::TEXT,GREATEST(4,length(e.id::TEXT)),'0'),o.id,{invoice_ref},
                COALESCE(c.name,'Walk-in customer'),i.entered_by,a.staff_name,NULL,NULL,NULL,NULL,
                NULL,e.amount,e.method,b.name
         FROM invoice_refunds e {invoice_join}
@@ -214,6 +215,92 @@ def inventory_report(db, start, end, interval, item, category, stock, offset, pa
             "offset":offset,"page_size":page_size}
 
 
+# Accounts whose ledger postings are cash movements for stock and sales. Profit and loss counts
+# those through sales revenue and cost of goods sold instead, so they are left out of
+# other income and operating expenses.
+TRADING_ACCOUNTS = {("income","Sales"),("income","Sales returns"),
+                    ("expense","Inventory purchases"),("expense","Purchase returns")}
+PROFIT_FIELDS = ("sales","returns","net_sales","cogs","gross_profit","other_income","expenses","stock_loss","net_profit")
+
+
+def unit_cost_sql(product):
+    """Weighted average cost of a product's batches, used when a sale has no batch allocation."""
+    return f"""(SELECT COALESCE(SUM(cb.cost*cb.quantity)/NULLIF(SUM(cb.quantity),0),AVG(cb.cost),0)
+               FROM batches cb WHERE cb.product_id={product})"""
+
+
+def profit_loss_report(db, start, end, interval):
+    bounds = (start,end+"T~")
+    periods = defaultdict(lambda:dict.fromkeys(PROFIT_FIELDS,0))
+    accounts = defaultdict(int)
+
+    def add(stamp, field, amount, account=None):
+        amount = round(amount or 0)
+        periods[bucket(stamp,interval)][field] += amount
+        if account:
+            accounts[account] += amount
+
+    for row in db.execute(f"""
+        SELECT o.completed_at occurred,l.quantity*l.price revenue,
+               COALESCE((SELECT SUM(a.quantity*b.cost) FROM order_batches a JOIN batches b ON b.id=a.batch_id
+                         WHERE a.order_id=o.id AND b.product_id=l.product_id),
+                        l.quantity*{unit_cost_sql("l.product_id")}) cost
+        FROM orders o JOIN order_lines l ON l.order_id=o.id
+        WHERE o.status IN ('paid','credit') AND o.completed_at BETWEEN ? AND ?""",bounds):
+        add(row["occurred"],"sales",row["revenue"])
+        add(row["occurred"],"cogs",row["cost"])
+    for row in db.execute(f"""
+        SELECT r.created occurred,l.quantity*l.price revenue,
+               CASE WHEN l.stock_change>0 THEN l.stock_change*COALESCE(b.cost,{unit_cost_sql("l.product_id")}) ELSE 0 END restocked
+        FROM invoice_return_lines l JOIN invoice_returns r ON r.id=l.return_id LEFT JOIN batches b ON b.id=l.batch_id
+        WHERE r.order_id IS NOT NULL AND r.created BETWEEN ? AND ?""",bounds):
+        add(row["occurred"],"returns",row["revenue"])
+        add(row["occurred"],"cogs",-row["restocked"])
+    for row in db.execute("""
+        SELECT a.created occurred,-a.change*b.cost loss FROM adjustments a JOIN batches b ON b.id=a.batch_id
+        WHERE a.reason<>'Opening stock import' AND a.created BETWEEN ? AND ?""",bounds):
+        add(row["occurred"],"stock_loss",row["loss"])
+    for row in db.execute("""
+        SELECT l.created occurred,a.kind,a.name account,l.amount FROM ledger l JOIN finance_accounts a ON a.id=l.account_id
+        WHERE a.kind IN ('income','expense') AND l.created BETWEEN ? AND ?""",bounds):
+        if (row["kind"],row["account"]) in TRADING_ACCOUNTS:
+            continue
+        field = "other_income" if row["kind"] == "income" else "expenses"
+        add(row["occurred"],field,row["amount"],(field,row["account"]))
+
+    totals = dict.fromkeys(PROFIT_FIELDS,0)
+    rows = []
+    for key in sorted(periods,reverse=True):
+        row = periods[key]
+        row["net_sales"] = row["sales"]-row["returns"]
+        row["gross_profit"] = row["net_sales"]-row["cogs"]
+        row["net_profit"] = row["gross_profit"]+row["other_income"]-row["expenses"]-row["stock_loss"]
+        rows.append(dict(row,period=key))
+        for field in PROFIT_FIELDS:
+            totals[field] += row[field]
+    totals["gross_margin"] = round(totals["gross_profit"]*1000/totals["net_sales"])/10 if totals["net_sales"] else None
+    totals["net_margin"] = round(totals["net_profit"]*1000/totals["net_sales"])/10 if totals["net_sales"] else None
+
+    def lines(field):
+        return [{"account":name,"amount":amount} for (kind,name),amount in sorted(accounts.items(),key=lambda item:item[0][1].casefold())
+                if kind == field and amount]
+
+    statement = [
+        {"section":"Revenue","label":"Sales","amount":totals["sales"]},
+        {"section":"Revenue","label":"Less sales returns","amount":-totals["returns"]},
+        {"section":"Revenue","label":"Net sales","amount":totals["net_sales"],"total":True},
+        {"section":"Cost of sales","label":"Cost of goods sold","amount":-totals["cogs"]},
+        {"section":"Cost of sales","label":"Gross profit","amount":totals["gross_profit"],"total":True},
+        *({"section":"Other income","label":line["account"],"amount":line["amount"]} for line in lines("other_income")),
+        {"section":"Other income","label":"Total other income","amount":totals["other_income"],"total":True},
+        *({"section":"Operating expenses","label":line["account"],"amount":-line["amount"]} for line in lines("expenses")),
+        {"section":"Operating expenses","label":"Stock write-offs and count adjustments","amount":-totals["stock_loss"]},
+        {"section":"Operating expenses","label":"Total operating expenses","amount":-(totals["expenses"]+totals["stock_loss"]),"total":True},
+        {"section":"Result","label":"Net profit" if totals["net_profit"]>=0 else "Net loss","amount":totals["net_profit"],"total":True},
+    ]
+    return {"totals":totals,"periods":rows,"statement":statement,"details":[],"detail_count":0,"offset":0,"page_size":None}
+
+
 def run(db, filters, today, stock_lookup, *, all_rows=False):
     kind = filters.get("type","sales")
     interval = filters.get("interval","day")
@@ -224,7 +311,9 @@ def run(db, filters, today, stock_lookup, *, all_rows=False):
     raw_offset = "0" if all_rows else filters.get("offset","0")
     offset = filter_id(raw_offset) if raw_offset != "0" else 0
     page_size = None if all_rows else PAGE_SIZE
-    if kind == "inventory":
+    if kind == PROFIT_LOSS:
+        report = profit_loss_report(db,start,end,interval)
+    elif kind == "inventory":
         report = inventory_report(db,start,end,interval,item,filters.get("category",""),stock_lookup(),offset,page_size)
     elif kind in RETURN_REPORTS:
         report = returns_report(db,kind,start,end,interval,item,filters.get("contact"),offset,page_size)

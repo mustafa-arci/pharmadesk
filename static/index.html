@@ -4,6 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#171429">
+  <script>
+    (function(){var t=null;try{t=localStorage.getItem('pharmadesk-theme')}catch(e){}
+    if(t!=='light'&&t!=='dark')t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';
+    document.documentElement.dataset.theme=t;})();
+  </script>
   <title>Pharmadesk · Pharmacy workspace</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -17,6 +22,7 @@
   <aside id="sidebar" aria-label="Main navigation"></aside>
   <div class="workspace">
     <header id="topbar"></header>
+    <div id="subscription-banner"></div>
     <main id="main" tabindex="-1"><p class="empty">Loading pharmacy workspace…</p></main>
   </div>
   <dialog id="dialog"></dialog>

@@ -23,6 +23,7 @@ RULE = colors.HexColor("#e5e0ed")
 TITLES = {
     "sales":"Sales report", "purchases":"Purchase report", "inventory":"Inventory report",
     "sales-returns":"Sales returns report", "purchase-returns":"Purchase returns report",
+    "profit-loss":"Profit and loss statement",
 }
 
 
@@ -64,6 +65,8 @@ def text(value):
 def source_filters(db, params, report):
     tags = [("Dates",f"{day(report['start'])} to {day(report['end'])}"),
             ("Grouped",{"day":"Daily","week":"Weekly","month":"Monthly"}[report["interval"]])]
+    if report["type"] == "profit-loss":
+        return tags
     if report["type"] == "inventory":
         tags.append(("Category",params.get("category") or "All categories"))
     else:
@@ -249,10 +252,37 @@ def returns_and_refunds(doc, report):
                 "Item or payment method","Units","Amount","Recorded by"],[9,8,18,15,21,6,11,12],rows,(5,6))
 
 
+def percent(value):
+    return "-" if value is None else f"{value:.1f}%"
+
+
+def profit_loss(doc, report):
+    totals = report["totals"]
+    doc.cards([("Net sales",money(totals["net_sales"])),("Gross profit",money(totals["gross_profit"])),
+               ("Gross margin",percent(totals["gross_margin"])),
+               ("Net profit" if totals["net_profit"]>=0 else "Net loss",money(totals["net_profit"])),
+               ("Net margin",percent(totals["net_margin"]))])
+    rows = []
+    for line in report["statement"]:
+        style = "shop" if line.get("total") else "cell"
+        rows.append((line["section"],Paragraph(text(line["label"]),doc.styles[style]),
+                     Paragraph(text(money(line["amount"])),ParagraphStyle("amount",parent=doc.styles[style],alignment=TA_RIGHT))))
+    doc.section("Statement",["Section","Line","Amount"],[2,4,1.4],rows,(2,),
+                "Sales are counted when completed and cost of goods sold uses the batch cost reserved for each sale. "
+                "Stock purchases appear through cost of goods sold, not as expenses.")
+    doc.section("Profit by period",["Period","Net sales","Cost of goods","Gross profit","Other income","Expenses","Net profit"],
+                [20,13,13,13,12,13,13],[
+        (period(row["period"],report["interval"]),money(row["net_sales"]),money(row["cogs"]),money(row["gross_profit"]),
+         money(row["other_income"]),money(row["expenses"]+row["stock_loss"]),money(row["net_profit"])) for row in report["periods"]
+    ],(1,2,3,4,5,6))
+
+
 def render(report, tags, profile, generated):
     doc = ReportDocument(profile,TITLES[report["type"]],generated)
     doc.header(tags)
-    if report["type"] == "inventory":
+    if report["type"] == "profit-loss":
+        profit_loss(doc,report)
+    elif report["type"] == "inventory":
         stock(doc,report)
     elif report["type"] in ("sales-returns","purchase-returns"):
         returns_and_refunds(doc,report)

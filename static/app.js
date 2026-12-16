@@ -1,5 +1,6 @@
 import {paperSizes,pageRule,renderPrintLayout} from '/print-layouts.js';
 import {templates,templateKind,templateSizes,sampleTemplate} from '/print-samples.js';
+import {barcodeSvg} from '/barcode.js';
 
 const paths = {
   logo:'<path d="M9 4h6v5h5v6h-5v5H9v-5H4V9h5z"/>',
@@ -26,6 +27,8 @@ const paths = {
   download:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
   check:'<path d="m5 12 4 4L19 6"/>',
   refresh:'<path d="M20 7v5h-5M4 17v-5h5m-4-2a7 7 0 0 1 12-4l3 4M4 14l3 4a7 7 0 0 0 12-4"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon:'<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/>',
   pill:'<path d="M7 5a5 5 0 0 1 7 0l5 5a5 5 0 0 1-7 7l-5-5a5 5 0 0 1 0-7Zm2.5 9.5 7-7"/>'
 };
 const icon = (name, size=20) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || ''}</svg>`;
@@ -62,6 +65,20 @@ const btn = (label,image,attrs='',style='secondary') => `<button type="button" c
 const textField = (name,label,value='',options='') => `<label>${label}<input name="${name}" value="${esc(value)}" ${options}></label>`;
 const option = (value,name,selected=false) => `<option value="${esc(value)}" ${selected?'selected':''}>${esc(name)}</option>`;
 const searchBox = (placeholder,label='Search') => `<label class="searchbox">${icon('search',17)}<input id="filter" value="${esc(filter)}" placeholder="${placeholder}" aria-label="${label}"></label>`;
+const currentTheme = () => document.documentElement.dataset.theme==='dark'?'dark':'light';
+const themeButton = () => {
+  const dark=currentTheme()==='dark';
+  return `<button type="button" class="icon-btn theme-toggle" data-action="theme" aria-label="${dark?'Switch to light theme':'Switch to dark theme'}" title="${dark?'Light theme':'Dark theme'}">${icon(dark?'sun':'moon',18)}</button>`;
+};
+function applyTheme(theme, remember=true) {
+  document.documentElement.dataset.theme=theme;
+  if (remember) { try { localStorage.setItem('pharmadesk-theme',theme); } catch {} }
+  document.querySelectorAll('.theme-toggle').forEach(button=>{ button.outerHTML=themeButton(); });
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change',event=>{
+  let saved=null; try { saved=localStorage.getItem('pharmadesk-theme'); } catch {}
+  if (!saved) applyTheme(event.matches?'dark':'light',false);
+});
 const action = (name,id) => `data-action="${name}"${id==null?'':` data-id="${id}"`}`;
 const table = (headers,body,empty='No records to show.') => `<div class="table-scroll"><table><thead><tr>${headers.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${body || `<tr><td colspan="${headers.length}" class="empty">${empty}</td></tr>`}</tbody></table></div>`;
 
@@ -88,6 +105,25 @@ let reportSequence = 0;
 let appliedReportDownload;
 const reportFilters = {};
 const isAdmin = () => data?.user.role==='admin';
+// Plan modules: the server enforces them; here unavailable buttons and report tabs are hidden.
+const REPORT_NEEDS = {sales:['reports'],inventory:['reports'],purchases:['reports','purchases'],
+  'sales-returns':['reports','returns'],'purchase-returns':['reports','purchases','returns'],'profit-loss':['profit_loss']};
+const ACTION_NEEDS = {'new-purchase':['purchases'],'receive-item':['purchases'],'go-purchases':['purchases'],'new-supplier':['purchases'],
+  'purchase-returns':['returns'],'sale-returns':['returns'],'new-expense':['finance'],'new-income':['finance'],'new-capital':['finance'],
+  'go-finance':['finance'],'finance-accounts':['finance'],'new-finance-account':['finance'],'add-bank':['finance'],
+  'cash-opening':['finance'],'fund-transfer':['finance'],'bulk-products':['import'],'print-labels':['barcodes'],
+  'report-sales':REPORT_NEEDS.sales,'report-inventory':REPORT_NEEDS.inventory,
+  'report-sales-returns':REPORT_NEEDS['sales-returns'],'report-purchase-returns':REPORT_NEEDS['purchase-returns']};
+const has = (...modules) => !data?.modules || modules.every(module=>data.modules.includes(module));
+const allowedAction = name => !ACTION_NEEDS[name] || has(...ACTION_NEEDS[name]);
+const visibleReportTypes = () => reportTypes.filter(([type])=>has(...(REPORT_NEEDS[type]||['reports'])));
+function stripUnavailable(root) {
+  if (root.dataset?.action && !allowedAction(root.dataset.action)) { root.remove(); return; }
+  for (const element of root.querySelectorAll('[data-action]')) if (!allowedAction(element.dataset.action)) element.remove();
+}
+new MutationObserver(changes=>{
+  for (const change of changes) for (const node of change.addedNodes) if (node.nodeType===1) stripUnavailable(node);
+}).observe(document.body,{childList:true,subtree:true});
 const isStockroom = () => data?.user.role==='stockroom';
 const canCreateSale = () => ['admin','sales'].includes(data?.user.role);
 const canPick = () => isAdmin() || isStockroom();
@@ -117,11 +153,16 @@ async function refresh() {
     await loadSession();
     return;
   }
+  if (response.status===403) {
+    const problem = await response.json();
+    if (problem.subscription) { renderSuspended(problem); return; }
+  }
   if (!response.ok) throw new Error('Could not load pharmacy data.');
   const next = await response.json();
   if (sequence !== stateSequence) return;
   if (!data || data.user.role!==next.user.role) salesTab=salesTabs[next.user.role][0];
   data = next;
+  if (data.pharmacy) knownPharmacy = data.pharmacy;
   page = pageFromHash();
   if (location.hash && location.hash!=='#'+page) history.replaceState(null,'','#'+page);
   document.body.classList.remove('signed-out');
@@ -138,6 +179,48 @@ async function post(path,payload={}) {
     throw error;
   }
   return result;
+}
+
+let knownPharmacy = null;
+
+function pharmacyPrefill() {
+  const fromLink = new URLSearchParams(location.search).get('pharmacy');
+  if (fromLink) return fromLink.trim().toLowerCase();
+  if (knownPharmacy) return knownPharmacy.slug;
+  try { return localStorage.getItem('pharmadesk-pharmacy') || ''; } catch { return ''; }
+}
+
+function longDate(value) {
+  return dateLabel(value,{day:'numeric',month:'long',year:'numeric'});
+}
+
+function subscriptionNotice(subscription, admin) {
+  if (!subscription) return '';
+  const {state,days_left:left,paid_until:end,grace_until:grace,reminder_days:remind} = subscription;
+  const help = [subscription.payment_instructions,subscription.support_contact?'Contact: '+subscription.support_contact:'']
+    .filter(Boolean).map(line=>`<p>${esc(line)}</p>`).join('');
+  if (state==='expired') return `<div class="subscription-banner locked" role="alert"><strong>Your subscription has expired.</strong>
+    <p>You can still view your records, but sales and changes are paused until payment is received.</p>${help}</div>`;
+  if (state==='grace') return `<div class="subscription-banner due" role="alert"><strong>Payment due: your subscription ended on ${esc(longDate(end))}.</strong>
+    <p>Renew by ${esc(longDate(grace))} to keep making sales without interruption.</p>${help}</div>`;
+  if (admin && left<=remind) {
+    const days = left===0?'today':left===1?'tomorrow':`in ${left} days`;
+    return `<div class="subscription-banner" role="status"><strong>${state==='trial'?'Your free trial ends':'Your subscription renews'} ${days} (${esc(longDate(end))}).</strong>${help}</div>`;
+  }
+  return '';
+}
+
+function renderSuspended(problem) {
+  clearWorkspace();
+  const subscription = problem.subscription || {};
+  main.innerHTML = `<section class="auth-card panel">
+    <div class="auth-brand"><span class="brand-mark">${icon('logo',23)}</span><strong>Pharmadesk</strong>${themeButton()}</div>
+    <h1>Account suspended</h1>
+    <p>${esc(problem.error||'This pharmacy account is suspended.')}</p>
+    ${subscription.suspend_reason?`<p class="detail-note">${esc(subscription.suspend_reason)}</p>`:''}
+    ${subscription.support_contact?`<p>Contact: ${esc(subscription.support_contact)}</p>`:''}
+    <div class="auth-form"><button type="button" class="btn" ${action('sign-out')}>Sign out</button></div>
+  </section>`;
 }
 
 function clearWorkspace() {
@@ -159,22 +242,26 @@ function clearWorkspace() {
   document.body.classList.add('signed-out');
   document.querySelector('#sidebar').replaceChildren();
   document.querySelector('#topbar').replaceChildren();
+  document.querySelector('#subscription-banner').replaceChildren();
   document.querySelector('#print-receipt').replaceChildren();
   document.querySelector('#toast').classList.remove('visible');
   main.replaceChildren();
 }
 
-function renderAuth(setup) {
+function renderAuth(setup=false, setupCode=false) {
   clearWorkspace();
+  const pharmacyId = pharmacyPrefill();
   main.innerHTML = `<section class="auth-card panel">
-    <div class="auth-brand"><span class="brand-mark">${icon('logo',23)}</span><strong>Pharmadesk</strong></div>
+    <div class="auth-brand"><span class="brand-mark">${icon('logo',23)}</span><strong>Pharmadesk</strong>${themeButton()}</div>
     <h1>${setup?'Create your administrator account':'Sign in to Pharmadesk'}</h1>
-    <p>${setup?'Set up the first account to manage your pharmacy and add staff.':'Use the staff account assigned to you.'}</p>
+    <p>${setup?'Set up the first account to manage your pharmacy and add staff.':'Use the pharmacy ID and staff account given to you.'}</p>
     <form class="auth-form">
+      ${setup?'':textField('pharmacy','Pharmacy ID',pharmacyId,'required minlength="3" maxlength="30" autocomplete="organization" autocapitalize="none" spellcheck="false"')}
       ${setup?textField('name','Full name','','required maxlength="80" autocomplete="name"'):''}
       ${textField('username','Username','','required minlength="3" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"')}
       ${textField('password','Password','','required maxlength="128" type="password" '+(setup?'minlength="10" autocomplete="new-password"':'autocomplete="current-password"'))}
       ${setup?'<small>Use at least 10 characters.</small>':''}
+      ${setup&&setupCode?textField('setup_code','Setup code','','required maxlength="100" autocomplete="off" spellcheck="false"'):''}
       <p class="form-error" role="alert"></p>
       <button type="submit" class="btn primary">${setup?'Create account':'Sign in'}</button>
     </form>
@@ -187,7 +274,10 @@ function renderAuth(setup) {
     error.textContent='';
     button.disabled=true;
     try {
-      await post(setup?'setup':'login',formData(form));
+      const fields = formData(form);
+      await post(setup?'setup':'login',fields);
+      if (fields.pharmacy) { try { localStorage.setItem('pharmadesk-pharmacy',fields.pharmacy.trim().toLowerCase()); } catch {} }
+      if (location.search) history.replaceState(null,'',location.pathname+location.hash);
       await refresh();
     } catch (problem) {
       error.textContent=problem.message;
@@ -202,8 +292,9 @@ async function loadSession() {
   const response=await fetch('/api/session');
   if (!response.ok) throw new Error('Could not load the pharmacy workspace.');
   const session=await response.json();
+  if (session.pharmacy) knownPharmacy = session.pharmacy;
   if (session.user) await refresh();
-  else renderAuth(session.setup_required);
+  else renderAuth(false);
 }
 
 async function signOut() {
@@ -258,11 +349,11 @@ function toast(message) {
 function renderNav() {
   const pending = data.orders.filter(o=>o.status===(data.user.role==='cashier'?'ready':'picking')).length;
   const initials=data.user.name.split(/\s+/).slice(0,2).map(word=>word[0]).join('').toUpperCase();
-  document.querySelector('#sidebar').innerHTML = `<a class="brand" href="#${data.pages[0]}"><span class="brand-mark">${icon('logo',23)}</span><span>Pharmadesk<small>Pharmacy workspace</small></span></a>
+  document.querySelector('#sidebar').innerHTML = `<a class="brand" href="#${data.pages[0]}"><span class="brand-mark">${icon('logo',23)}</span><span>Pharmadesk<small>${esc(data.pharmacy?.name||'Pharmacy workspace')}</small></span></a>
     ${navigation.map(([title,items])=>group(title,items)).join('')}
     <div class="sidebar-bottom"><div class="store-mark">${icon('store',18)}</div><div><strong>${esc(data.pharmacy_name)}</strong><small>Retail pharmacy · PKR</small></div></div>`;
   const label=nav.find(item=>item[0]===page)[1];
-  document.querySelector('#topbar').innerHTML = `<div class="breadcrumbs"><button class="icon-btn mobile-menu" ${action('menu')} aria-label="Toggle navigation" aria-expanded="${document.body.classList.contains('nav-open')}">${icon('menu')}</button><span class="crumb-root">Workspace</span>${icon('chevron',14)}<strong>${label}</strong></div><div class="top-right"><button class="quick-find-button" ${action('quick-find')} aria-label="Quick find">${icon('search',16)}<span>Quick find</span><kbd>Ctrl K</kbd></button><span class="date-chip">${icon('calendar',16)}${dateLabel(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span><span class="top-divider"></span><button class="account-button" ${action('account')} aria-label="My account"><span class="avatar">${esc(initials)}</span><span class="account-summary"><strong>${esc(data.user.name)}</strong><small>${esc(data.roles[data.user.role])}</small></span>${icon('down',14)}</button></div>`;
+  document.querySelector('#topbar').innerHTML = `<div class="breadcrumbs"><button class="icon-btn mobile-menu" ${action('menu')} aria-label="Toggle navigation" aria-expanded="${document.body.classList.contains('nav-open')}">${icon('menu')}</button><span class="crumb-root">Workspace</span>${icon('chevron',14)}<strong>${label}</strong></div><div class="top-right"><button class="quick-find-button" ${action('quick-find')} aria-label="Quick find">${icon('search',16)}<span>Quick find</span><kbd>Ctrl K</kbd></button><span class="date-chip">${icon('calendar',16)}${dateLabel(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span>${themeButton()}<span class="top-divider"></span><button class="account-button" ${action('account')} aria-label="My account"><span class="avatar">${esc(initials)}</span><span class="account-summary"><strong>${esc(data.user.name)}</strong><small>${esc(data.roles[data.user.role])}</small></span>${icon('down',14)}</button></div>`;
   function group(title,items) {
     const visible=items.filter(([route])=>data.pages.includes(route));
     return visible.length?`<div class="nav-group"><div class="nav-label">${title}</div>${visible.map(link).join('')}</div>`:'';
@@ -345,7 +436,7 @@ function dashboard() {
       <div class="workbench-column">
         ${finance}
         ${dashboardPanel('Quick actions',shortcutGrid(shortcuts))}
-        ${isAdmin()?dashboardCash():''}
+        ${isAdmin()&&has('finance')?dashboardCash():''}
       </div>
     </div>`;
 }
@@ -423,7 +514,7 @@ function inventoryDashboard() {
       </div>
       <div class="workbench-column">
         ${dashboardPanel('Quick actions',shortcutGrid(shortcuts))}
-        ${isAdmin()?recentReceipts():dashboardPanel('Orders to pick',dashboardOrders(data.orders.filter(order=>order.status==='picking').slice(0,5),
+        ${isAdmin()?(has('purchases')?recentReceipts():''):dashboardPanel('Orders to pick',dashboardOrders(data.orders.filter(order=>order.status==='picking').slice(0,5),
           'No orders are waiting for picking.'),btn('Open queue','arrow',action('sales-picking'),'small'))}
       </div>
     </div>`;
@@ -669,7 +760,7 @@ function usersPage() {
 }
 
 const reportTypes = [['sales','Sales'],['purchases','Purchases'],['inventory','Inventory'],
-  ['sales-returns','Sales returns'],['purchase-returns','Purchase returns']];
+  ['sales-returns','Sales returns'],['purchase-returns','Purchase returns'],['profit-loss','Profit & loss']];
 const isReturnReport = kind => ['sales-returns','purchase-returns'].includes(kind);
 
 function reportDates(preset) {
@@ -682,25 +773,28 @@ function reportDates(preset) {
 }
 
 function reportsPage() {
+  const available=visibleReportTypes();
+  if (!available.some(([type])=>type===reportType)) reportType=available[0]?.[0]||'sales';
   const settings=reportFilters[reportType] || {preset:'month',...reportDates('month')};
   const sales=['sales','sales-returns'].includes(reportType);
   const categoryNames=data.inventory_categories.map(category=>category.name);
   const contacts=data.contacts.filter(contact=>contact.kind===(sales?'customer':'supplier'));
   const select=(name,label,items)=>`<label>${label}<select name="${name}" aria-label="${label}">
     ${items.map(([value,text])=>option(value,text,value===(settings[name]||''))).join('')}</select></label>`;
-  return heading('Reports','Review sales, purchases, stock movement, returns and refunds for a selected period.')+
-    `<section class="panel report-controls"><div class="list-toolbar">${tabs(reportType,reportTypes,'reports')}
+  const profit=reportType==='profit-loss';
+  return heading('Reports','Review sales, purchases, stock movement, returns, refunds and profit for a selected period.')+
+    `<section class="panel report-controls"><div class="list-toolbar">${tabs(reportType,available,'reports')}
       ${btn('Download PDF','download','id="download-report" '+action('download-report')+' disabled')}</div>
       <form id="report-form">
         ${select('preset','Date range',[['today','Today'],['week','This week'],['month','This month'],['custom','Custom range']])}
         ${textField('start','From',settings.start,'required type="date"')}
         ${textField('end','To',settings.end,'required type="date"')}
         ${select('interval','Group by',[['day','Daily'],['week','Weekly'],['month','Monthly']])}
-        ${reportType==='inventory'?select('category','Category',[['','All categories'],...categoryNames.map(name=>[name,name])]):
+        ${profit?'':reportType==='inventory'?select('category','Category',[['','All categories'],...categoryNames.map(name=>[name,name])]):
           select('contact',sales?'Customer':'Supplier',[
             ['',sales?'All customers':'All suppliers'],...(sales?[['walk-in','Walk-in customers']]:[]),
             ...contacts.map(contact=>[String(contact.id),contact.name])])}
-        ${select('item','Item',[['','All items'],...data.products.map(p=>[String(p.id),`${p.name} · ${p.sku}`])])}
+        ${profit?'':select('item','Item',[['','All items'],...data.products.map(p=>[String(p.id),`${p.name} · ${p.sku}`])])}
         <button type="submit" class="btn primary">Apply filters</button>
       </form></section>
       <div id="report-results" aria-live="polite"><p class="empty">Loading report…</p></div>`;
@@ -790,6 +884,32 @@ function stockReport(result) {
       ${table(['Item','Category','In stock','Reserved','Available','Earliest expiry',''],stock,'No items match the selected filters.')}</section>`;
 }
 
+const percentLabel = value => value===null||value===undefined?'—':`${value.toFixed(1)}%`;
+
+function profitReport(result) {
+  const totals=result.totals;
+  const loss=totals.net_profit<0;
+  const statement=result.statement.map((line,index)=>{
+    const first=index===0||result.statement[index-1].section!==line.section;
+    return `<tr class="${line.total?'statement-total':''}"><td>${first?`<strong>${esc(line.section)}</strong>`:''}</td>
+      <td class="${line.total?'primary-cell':''}">${esc(line.label)}</td>
+      <td class="nowrap amount ${line.amount<0?'negative':''}">${cash(line.amount)}</td></tr>`;
+  }).join('');
+  const periods=result.periods.map(row=>`<tr><td class="primary-cell">${printPeriod(row.period,result.interval)}</td>
+    <td class="nowrap">${cash(row.net_sales)}</td><td class="nowrap">${cash(row.cogs)}</td>
+    <td class="nowrap">${cash(row.gross_profit)}</td><td class="nowrap">${cash(row.other_income)}</td>
+    <td class="nowrap">${cash(row.expenses+row.stock_loss)}</td>
+    <td class="primary-cell nowrap ${row.net_profit<0?'negative':''}">${cash(row.net_profit)}</td></tr>`).join('');
+  return `<div class="metrics three">${metric('Net sales',cash(totals.net_sales),'wallet','violet','Sales less returns')}
+    ${metric('Gross profit',cash(totals.gross_profit),'stack','blue',`${percentLabel(totals.gross_margin)} gross margin`)}
+    ${metric(loss?'Net loss':'Net profit',cash(totals.net_profit),'receipt',loss?'amber':'mint',`${percentLabel(totals.net_margin)} of net sales`)}</div>
+    <section class="panel report-section"><div class="panel-head"><div><h2>Profit and loss statement</h2>
+      <p>${dateLabel(result.start)} to ${dateLabel(result.end)} · Sales are counted when completed. Cost of goods sold uses the batch cost reserved for each sale, so stock purchases are not counted again as expenses.</p></div></div>
+      <div class="profit-statement">${table(['Section','Line','Amount'],statement)}</div></section>
+    <section class="panel report-section"><div class="panel-head"><h2>Profit by period</h2></div>
+      ${table(['Period','Net sales','Cost of goods','Gross profit','Other income','Expenses','Net profit'],periods,'No sales, income or expenses in this period.')}</section>`;
+}
+
 async function loadReport(offset=0) {
   const target=main.querySelector('#report-results');
   if (!target) return;
@@ -806,7 +926,7 @@ async function loadReport(offset=0) {
     if (!target.isConnected||sequence!==reportSequence) return;
     if (response.status===401) {await loadSession();return;}
     if (!response.ok) throw new Error(result.error);
-    const renderReport=result.type==='inventory'?stockReport:isReturnReport(result.type)?returnReport:invoiceReport;
+    const renderReport=result.type==='profit-loss'?profitReport:result.type==='inventory'?stockReport:isReturnReport(result.type)?returnReport:invoiceReport;
     target.innerHTML=renderReport(result);
     params.delete('offset');
     appliedReportDownload=params.toString();
@@ -868,6 +988,7 @@ function render() {
   const focused = ['filter','queue-search'].includes(document.activeElement?.id)?document.activeElement:null;
   const cursor = focused?.selectionStart;
   renderNav();
+  document.querySelector('#subscription-banner').innerHTML = subscriptionNotice(data.subscription,isAdmin());
   main.classList.toggle('workbench',page==='dashboard'||page==='inventory-dashboard');
   if (page==='activity' && main.querySelector('#activity-results')) return;
   if (page==='reports' && main.querySelector('#report-form')) return;
@@ -911,7 +1032,7 @@ function productList(list) {
 }
 
 function productInput(list) {
-  return `<label>Product or SKU<input class="product-picker" list="product-options" placeholder="Search by name or SKU" required></label>`;
+  return `<label>Product or SKU<input class="product-picker" list="product-options" placeholder="Search or scan a barcode" autocomplete="off"></label>`;
 }
 
 function selectedProduct(input,list) {
@@ -969,7 +1090,9 @@ function purchaseForm(productId) {
 
 function readSaleLines(products,purchase=false) {
   const lines = [];
-  for (const row of dialog.querySelectorAll('.line-item')) {
+  const rows = [...dialog.querySelectorAll('.line-item')];
+  const filled = rows.filter(row=>row.querySelector('.product-picker').value.trim());
+  for (const row of filled.length?filled:rows) {
     const input = row.querySelector('.product-picker');
     const product = selectedProduct(input,products);
     if (!product) {
@@ -1013,6 +1136,34 @@ function configureLines(purchase,products,productId) {
     update();
   });
   lines.addEventListener('input',event=>{event.target.setCustomValidity('');update();});
+  lines.addEventListener('keydown',event=>{
+    const input = event.target.closest('.product-picker');
+    if (!input || event.key!=='Enter') return;
+    event.preventDefault();
+    const product = selectedProduct(input,products);
+    if (!product) {
+      input.setCustomValidity('No product matches this barcode or name.');
+      input.reportValidity();
+      return;
+    }
+    const row = input.closest('.line-item');
+    const existing = [...lines.querySelectorAll('.line-item')].find(other=>other!==row&&selectedProduct(other.querySelector('.product-picker'),products)?.id===product.id);
+    if (existing && !purchase) {
+      const quantity = existing.querySelector('[name="quantity"]');
+      quantity.value = Number(quantity.value||0)+1;
+      input.value = '';
+      update();
+      return;
+    }
+    input.value = `${product.sku} · ${product.name}`;
+    if (purchase) {
+      row.querySelector('[name="quantity"]').focus();
+    } else if (lines.childElementCount<100) {
+      lines.insertAdjacentHTML('beforeend',entry);
+      lines.lastElementChild.querySelector('input').focus();
+    }
+    update();
+  });
   lines.addEventListener('click',event=>{
     const remove = event.target.closest('.remove-line');
     if (remove && lines.childElementCount>1) { remove.closest('.line-item').remove(); update(); }
@@ -1262,13 +1413,16 @@ function productForm(id) {
   const item = data.products.find(p=>p.id===id);
   modal(item?'Edit product':'Add product','Set product details, selling price and reorder level.',`
     <div class="form-grid">${textField('name','Product name',item?.name,'required maxlength="250"')}
-    ${textField('sku','SKU or barcode',item?.sku,'required maxlength="250"')}
+    <label>SKU or barcode<input name="sku" value="${esc(item?.sku??'')}" maxlength="250" placeholder="Leave blank to generate" autocomplete="off" spellcheck="false"><small>Scan the box barcode, or leave blank and Pharmadesk creates one.</small></label>
     ${textField('category','Category',item?.category,'required maxlength="250" list="inventory-category-options"')}
     <datalist id="inventory-category-options">${data.inventory_categories.map(category=>option(category.name,category.name)).join('')}</datalist>
     ${textField('unit','Selling unit',item?.unit,'required maxlength="250" placeholder="e.g. Strip"')}
     ${textField('price','Sale price (Rs)',item?item.price/100:'','required type="number" min="0" step="0.01"')}
     ${textField('reorder','Reorder level',item?.reorder??10,'required type="number" min="0"')}</div>`,
-    form=>submit('products',{...formData(form),id},item?'Product updated.':'Product added.',()=>navigate('inventory')));
+    form=>submit('products',{...formData(form),id},item?'Product updated.':'Product added.',result=>{
+      navigate('inventory');
+      if (!item && !form.elements.sku.value.trim()) productDetails(result.id);
+    }));
 }
 
 function bulkProducts() {
@@ -1277,7 +1431,7 @@ function bulkProducts() {
   modal('Bulk add products','Upload a CSV file or paste its contents to review products before adding them.',`
     <div class="import-guide">
       <a class="btn small" href="data:text/csv;charset=utf-8,${encodeURIComponent(columns+'\r\n')}" download="pharmadesk-product-template.csv">Download CSV template</a>
-      <p>Required columns are name, SKU, category, unit and price in PKR. A blank reorder level defaults to 10.</p>
+      <p>Required columns are name, SKU, category, unit and price in PKR. Leave a SKU blank to generate a barcode. A blank reorder level defaults to 10.</p>
       <p>For opening stock, enter batch, expiry in YYYY-MM-DD format, quantity and unit cost in PKR. Each SKU can appear once.</p>
     </div>
     <label>CSV file<input name="file" type="file" accept=".csv,text/csv"></label>
@@ -1356,7 +1510,7 @@ function showImportResult(result) {
   target.innerHTML=`<div class="import-preview"><p><strong>${result.count.toLocaleString()} ${result.count===1?'product':'products'} ready to import</strong>
     ${result.count>result.sample.length?`<small>Showing the first ${result.sample.length} products.</small>`:''}</p>
     <div class="inner-table">${table(['Product','SKU','Sale price','Opening stock'],result.sample.map(product=>`<tr>
-    <td class="primary-cell">${esc(product.name)}</td><td>${esc(product.sku)}</td><td>${cash(product.price)}</td><td>${product.quantity}</td></tr>`).join(''))}</div></div>`;
+    <td class="primary-cell">${esc(product.name)}</td><td>${product.sku?esc(product.sku):'<small class="cell-sub">Generated on import</small>'}</td><td>${cash(product.price)}</td><td>${product.quantity}</td></tr>`).join(''))}</div></div>`;
 }
 
 function productDetails(id) {
@@ -1365,11 +1519,46 @@ function productDetails(id) {
   const batches = data.batches.filter(b=>b.product_id===id);
   const manage = isAdmin();
   modal(esc(item.name),`${esc(item.sku)} · ${esc(item.category)} · ${esc(item.unit)}`,`
+    <div class="product-barcode">${barcodeSvg(item.sku)}${btn('Print labels','receipt',action('print-labels',id),'small')}</div>
     <div class="detail-status">${badge('ready',item.available+' available')}<span>${item.reserved} reserved · ${item.stock} in stock</span></div>
     <div class="inner-table">${table(manage?['Batch','Expiry','Count','Unit cost','']:['Batch','Expiry','Count'],batches.map(b=>`<tr>
     <td class="primary-cell">${esc(b.lot)}</td><td>${dateLabel(b.expiry)}${b.expiry<data.today?'<small class="cell-sub">Expired</small>':''}</td>
     <td>${b.quantity}</td>${manage?`<td>${cash(b.cost)}</td><td>${btn('Adjust',null,action('adjust',b.id),'small')}</td>`:''}</tr>`).join(''),'No batches received.')}</div>
     ${manage?`<div class="heading-actions">${btn('Edit product','edit',action('edit-product',id))}${btn('Receive stock','plus',action('new-purchase'))}</div>`:''}`,null,'',true);
+}
+
+const labelSizes = {
+  a4:{name:'A4 sheet · 3 × 8 labels',page:'@page {size: 210mm 297mm; margin: 10mm 6mm;}'},
+  roll50:{name:'Label roll · 50 × 25 mm',page:'@page {size: 50mm 25mm; margin: 0;}'},
+  roll38:{name:'Label roll · 38 × 25 mm',page:'@page {size: 38mm 25mm; margin: 0;}'},
+};
+
+function labelDialog(id) {
+  const item = data.products.find(p=>p.id===id);
+  if (!item) return;
+  const preview = barcodeSvg(item.sku);
+  if (!preview) {
+    modal('Print labels','This SKU contains characters that cannot be printed as a barcode.','<p>Edit the product and clear the SKU to generate a barcode.</p>',null,'');
+    return;
+  }
+  modal('Print labels',`${esc(item.name)} · ${esc(item.sku)}`,`
+    <div class="product-barcode">${preview}</div>
+    <div class="form-grid">
+      <label>Label paper<select name="size">${Object.entries(labelSizes).map(([key,size])=>option(key,size.name)).join('')}</select></label>
+      ${textField('copies','Number of labels',Math.min(Math.max(item.stock||1,1),24),'required type="number" min="1" max="500"')}
+      <label class="checkbox"><input type="checkbox" name="show_price" ${item.price===undefined?'disabled':'checked'}> Show sale price</label>
+    </div>`,form=>{
+      const size = labelSizes[form.elements.size.value] ? form.elements.size.value : 'a4';
+      const copies = Math.min(Math.max(Number(form.elements.copies.value)||1,1),500);
+      const price = form.elements.show_price.checked && item.price!==undefined ? `<span class="label-price">${cash(item.price)}</span>` : '';
+      const label = `<div class="product-label"><strong>${esc(item.name)}</strong>${barcodeSvg(item.sku,{height:40})}${price}</div>`;
+      const sheet = document.createElement('article');
+      sheet.className = `label-sheet label-${size}`;
+      sheet.innerHTML = label.repeat(copies);
+      document.querySelector('#print-receipt').replaceChildren(sheet);
+      document.querySelector('#live-paper-rule').textContent = labelSizes[size].page;
+      window.print();
+    },'Print labels');
 }
 
 function adjustmentForm(id) {
@@ -1869,7 +2058,7 @@ function editPharmacyProfile() {
 
 const actions = {
   'new-sale':orderForm,'new-purchase':purchaseForm,'order':orderDetails,'print-order':printReceipt,'print-purchase':printPurchase,
-  'new-product':()=>productForm(),'bulk-products':bulkProducts,'edit-product':productForm,'product-details':productDetails,'adjust':adjustmentForm,
+  'new-product':()=>productForm(),'bulk-products':bulkProducts,'edit-product':productForm,'product-details':productDetails,'print-labels':labelDialog,'adjust':adjustmentForm,
   'inventory-categories':inventoryCategories,'new-inventory-category':addInventoryCategory,
   'purchase':purchaseDetails,'new-customer':()=>contactForm('customer'),'new-supplier':()=>contactForm('supplier'),
   'edit-contact':id=>contactForm(data.contacts.find(c=>c.id===id)?.kind,id),
@@ -1885,6 +2074,7 @@ const actions = {
   'download-report':downloadReport,
   'report-order':id=>openReportInvoice('sale',id),'report-purchase':id=>openReportInvoice('purchase',id),
   'quick-find':quickFind,
+  'theme':()=>applyTheme(currentTheme()==='dark'?'light':'dark'),
   'go-customers':()=>navigate('customers'),'go-sales':()=>openSalesList(salesTabs[data.user.role][0]),
   'go-finance':()=>navigate('finance'),'go-purchases':()=>navigate('purchases'),
   'go-inventory':()=>openStockList(),'go-inventory-dashboard':()=>navigate('inventory-dashboard'),

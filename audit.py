@@ -33,7 +33,7 @@ def migrate(db):
     db.execute("ALTER TABLE order_activity ADD COLUMN staff_name TEXT")
     db.execute("""UPDATE order_activity SET staff_name=(SELECT name FROM staff_users WHERE id=order_activity.staff_id)""")
     for entry in db.execute("""SELECT a.order_id,a.status,a.created,u.id,u.name,u.username FROM order_activity a
-                              JOIN staff_users u ON a.staff_id=u.id ORDER BY a.created,a.rowid"""):
+                              JOIN staff_users u ON a.staff_id=u.id ORDER BY a.created,a.seq"""):
         identifier = entry["order_id"]
         log(db,entry,entry["created"],ORDER_ACTIONS.get(entry["status"],"Changed order"),
             "sale",identifier,order_reference(identifier))
@@ -54,9 +54,9 @@ def create_invoice_origins(db):
 def list_activity(db, before, query):
     pattern = "%" + query.replace("\\","\\\\").replace("%","\\%").replace("_","\\_") + "%"
     filters = """
-        WHERE (? IS NULL OR a.id<?) AND (
-            a.staff_name LIKE ? ESCAPE '\\' OR a.username LIKE ? ESCAPE '\\' OR a.action LIKE ? ESCAPE '\\'
-            OR a.reference LIKE ? ESCAPE '\\' OR a.details LIKE ? ESCAPE '\\' OR i.entered_by LIKE ? ESCAPE '\\')
+        WHERE (?::BIGINT IS NULL OR a.id<?) AND (
+            a.staff_name ILIKE ? ESCAPE '\\' OR a.username ILIKE ? ESCAPE '\\' OR a.action ILIKE ? ESCAPE '\\'
+            OR a.reference ILIKE ? ESCAPE '\\' OR a.details ILIKE ? ESCAPE '\\' OR i.entered_by ILIKE ? ESCAPE '\\')
     """
     rows = [dict(row) for row in db.execute(
         f"""SELECT a.*,i.entered_by FROM activity_log a LEFT JOIN invoice_origins i
