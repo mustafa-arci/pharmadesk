@@ -1,5 +1,5 @@
 export const templates = {
-  invoice:'Sales invoice', purchase:'Purchase invoice', 'sale-return':'Sales return note',
+  invoice:'Sales invoice', doctor:'Doctor Slip', purchase:'Purchase invoice', 'sale-return':'Sales return note',
   'purchase-return':'Purchase return note', customer:'Customer ledger', supplier:'Supplier ledger'
 };
 
@@ -48,6 +48,11 @@ function sampleLedger(template){
 }
 export function sampleTemplate(template) {
   if (template==='invoice') return sampleInvoice();
+  if (template==='doctor') {
+    const sample=sampleInvoice();
+    sample.items[0].directions={schedule:{morning:'1',afternoon:'1',evening:'1'},note:'Sample directions for layout preview'};
+    return {...sample,title:'Doctor Slip',doctorSlip:true};
+  }
   if (templateKind(template)==='ledger') return sampleLedger(template);
   const purchase=template!=='sale-return';
   const returns=template!=='purchase';

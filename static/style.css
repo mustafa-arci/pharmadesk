@@ -141,6 +141,11 @@ dialog::backdrop {background:#1e142b83}
 .line-item {display:grid;grid-template-columns:minmax(130px,1fr) 75px 77px 29px;align-items:end;gap:7px;padding:8px;background:#f9f7fd;border:1px solid #efebf6;border-radius:8px}
 .line-item.purchase-line {grid-template-columns:minmax(130px,1fr) 60px 87px 111px 79px 29px}
 .purchase-terms {grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
+.dose-fields {grid-column:1/-1;min-width:0;margin:0;padding:8px 10px;border:1px solid var(--line);border-radius:7px}
+.dose-fields[hidden] {display:none}
+.dose-fields legend {padding:0 4px;font-size:12px;font-weight:700}
+.dose-inputs {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.dose-inputs label:last-child {grid-column:1/-1}
 .purchase-line-summary {grid-column:1/-1}
 .line-item .icon-btn {margin-bottom:3px}
 .line-amount {align-self:stretch;display:flex;flex-direction:column;justify-content:space-between;color:#544965;font-weight:700}

@@ -1,4 +1,4 @@
-import {paperSizes,pageRule,renderPrintLayout} from '/print-layouts.js';
+import {paperSizes,pageRule,renderPrintLayout,doseTimes,printMedicineDirections} from '/print-layouts.js';
 import {templates,templateKind,templateSizes,sampleTemplate} from '/print-samples.js';
 import {barcodeSvg} from '/barcode.js';
 
@@ -1107,6 +1107,7 @@ function orderForm(productId) {
   modal('New sale','Enter the medicines and send the order to the stockroom.',`
     <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
     <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
+    <label>Slip format<select name="slip_type">${option('normal','Normal Slip')}${option('doctor','Doctor Slip')}</select></label>
     ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
     <div class="section-label">Order items</div>${productList(available)}<div id="lines"></div>
     ${btn('Add item','plus',action('add-line'),'small')}
@@ -1199,7 +1200,8 @@ function purchaseForm(productId,draft) {
 function readSaleLines(products,purchase=false) {
   const lines = [];
   const rows = [...dialog.querySelectorAll('.line-item')];
-  const filled = rows.filter(row=>row.querySelector('.product-picker').value.trim());
+  const filled = rows.filter(row=>row.querySelector('.product-picker').value.trim()||
+    [...row.querySelectorAll('.dose-fields:not(:disabled) input')].some(input=>input.value.trim()));
   for (const row of filled.length?filled:rows) {
     const input = row.querySelector('.product-picker');
     const product = selectedProduct(input,products);
@@ -1213,6 +1215,8 @@ function readSaleLines(products,purchase=false) {
       for (const key of purchaseFields) line[key]=row.querySelector(`[name="${key}"]`).value;
       if (line.purchase_unit==='pack') line.pack_size=product.pack_size??1;
     }
+    const dose=row.querySelector('.dose-fields:not(:disabled)');
+    if (dose) line.directions=Object.fromEntries([...dose.querySelectorAll('input')].map(input=>[input.name,input.value]));
     lines.push(line);
   }
   return lines;
@@ -1223,6 +1227,7 @@ const purchaseDefaults={purchase_unit:'unit',bonus:0,discount_kind:'amount',disc
 
 function configureLines(purchase,products,productId,draftLines,openReturn=false) {
   const lines = dialog.querySelector('#lines');
+  const slipFormat=dialog.querySelector('[name="slip_type"]');
   const entry = `<div class="line-item ${purchase?'purchase-line':''}">
       ${productInput(products)}${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
       ${purchase?textField('lot','Batch number','','required maxlength="250"')+textField('expiry','Expiry','','type="date" required min="'+data.today+'"')+textField('cost','Unit cost (Rs)','','type="number" min="0" step="0.01" required'):
@@ -1234,12 +1239,18 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
       ${textField('discount','Discount',0,'type="number" min="0" step="0.01"')}
       ${textField('gst','GST (%)',0,'type="number" min="0" max="100" step="0.01"')}
       ${textField('advance_tax','Advance tax (%)',0,'type="number" min="0" max="100" step="0.01"')}
-      <small class="cell-sub purchase-line-summary" aria-live="polite"></small></div>`:''}</div>`;
+      <small class="cell-sub purchase-line-summary" aria-live="polite"></small></div>`:''}
+      ${slipFormat?`<fieldset class="dose-fields" hidden disabled><legend>Prescribed directions</legend><div class="dose-inputs">
+      ${Object.entries(doseTimes).map(([key,label])=>textField(key,label,'','type="number" inputmode="decimal" min="0" max="999" step="0.01"')).join('')}
+      ${textField('note','Instructions or duration (optional)','','maxlength="250"')}</div>
+      <small class="form-help">Enter the prescribed quantities. Use 0 for a skipped time, or leave all three blank.</small></fieldset>`:''}</div>`;
   function update() {
     const rows = [...lines.querySelectorAll('.line-item')];
     const basis=dialog.querySelector('[name="price_basis"]')?.value||data.sale_price_bases?.[0]?.key||'sale_1';
     let total = 0;
     for (const row of rows) {
+      const directions=row.querySelector('.dose-fields');
+      if (directions) directions.hidden=directions.disabled=slipFormat.value!=='doctor';
       const picker=row.querySelector('.product-picker');
       const product = selectedProduct(picker,products);
       const count = Number(row.querySelector('[name="quantity"]').value);
@@ -1297,6 +1308,7 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
   });
   lines.addEventListener('input',event=>{event.target.setCustomValidity('');update();});
   lines.addEventListener('change',update);
+  slipFormat?.addEventListener('change',update);
   if (!purchase) dialog.querySelector('[name="discount"]')?.addEventListener('input',update);
   if (!purchase) dialog.querySelector('[name="price_basis"]')?.addEventListener('change',update);
   lines.addEventListener('keydown',event=>{
@@ -1311,7 +1323,7 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
     }
     const row = input.closest('.line-item');
     const existing = [...lines.querySelectorAll('.line-item')].find(other=>other!==row&&selectedProduct(other.querySelector('.product-picker'),products)?.id===product.id);
-    if (existing && !purchase) {
+    if (existing && !purchase && ![...row.querySelectorAll('.dose-fields:not(:disabled) input')].some(field=>field.value.trim())) {
       const quantity = existing.querySelector('[name="quantity"]');
       quantity.value = Number(quantity.value||0)+1;
       input.value = '';
@@ -1340,7 +1352,8 @@ function orderDetails(id) {
   if (!order) return;
   const showPrices = !isStockroom();
   const headers = showPrices?['Medicine','Quantity','Unit price','Amount']:['Medicine','Quantity'];
-  const items = table(headers,order.lines.map(l=>`<tr><td class="primary-cell">${esc(l.name)}</td><td>${l.quantity} ${esc(l.unit)}</td>${showPrices?`<td>${cash(l.price)}</td><td>${cash(l.price*l.quantity)}</td>`:''}</tr>`).join(''));
+  const items = table(headers,order.lines.map(l=>`<tr><td class="primary-cell">${esc(l.name)}
+    ${showPrices&&order.slip_type==='doctor'?printMedicineDirections(l.directions):''}</td><td>${l.quantity} ${esc(l.unit)}</td>${showPrices?`<td>${cash(l.price)}</td><td>${cash(l.price*l.quantity)}</td>`:''}</tr>`).join(''));
   const status = order.status;
   const allocations = status!=='cancelled' && order.batches.length ? pickingBatches(order) : '';
   const picking = status==='picking' && canPick();
@@ -1353,7 +1366,7 @@ function orderDetails(id) {
       ${entry.details?` · ${esc(entry.details)}`:''}</li>`).join('')}</ul></div>`:'';
   modal(orderNo(id),`${esc(order.customer)} · ${dateLabel(order.created)} at ${timeLabel(order.created)}`,`
     ${invoiceOrigin(order.entered_by)}
-    <div class="detail-status">${badge(status,statusLabels[status])}
+    <div class="detail-status">${badge(status,statusLabels[status])}${showPrices&&order.slip_type==='doctor'?'<span>Doctor Slip</span>':''}
     ${order.returned?`<span>Returned ${cash(order.returned)} · Net invoice ${cash(order.net_total)}</span>`:''}
     ${status==='paid'?`<span>${order.payment==='On account'?'Settled through the customer ledger':`Payment · ${esc(paymentLabel(order.payment,order.bank||order.cash_drawer))}`}</span>`:''}</div>
     ${order.notes?`<p class="detail-note">${esc(order.notes)}</p>`:''}
@@ -1363,7 +1376,7 @@ function orderDetails(id) {
     ${order.refund_due?`<p class="detail-note">Customer refund due ${cash(order.refund_due)}</p>`:''}
     ${isAdmin()&&['paid','credit'].includes(status)?btn('Sales returns','receipt',action('sale-returns',id)):''}
     ${paying?methodField('payment'):''}
-    ${printing?printControls('invoice',status==='paid'?'Print receipt':'Print invoice',action('print-order',id)):''}
+    ${printing?printControls('invoice',order.slip_type==='doctor'?'Print Doctor Slip':status==='paid'?'Print receipt':'Print invoice',action('print-order',id)):''}
     ${status==='ready'&&isAdmin()&&order.customer_id&&order.total>0?btn('Complete on account',null,action('credit-order',id)):''}
     ${status==='credit'&&isAdmin()?btn('Customer ledger','receipt',action('contact-ledger',order.customer_id)):''}
     ${cancelling?btn('Cancel order',null,action('cancel-order',id),'danger'):''}`,
@@ -1446,10 +1459,11 @@ function printReceipt(id) {
     const payer=order.activity.find(entry=>entry.status==='paid');
     if (payer) payments.push({label:'Payment recorded by',value:payer.name});
   }
+  const doctorSlip=order.slip_type==='doctor';
   printDocument('invoice',{
-    title:'Sales invoice',reference:orderNo(order.id),date:dateTime(order.completed_at || order.created),
+    title:doctorSlip?'Doctor Slip':'Sales invoice',doctorSlip,reference:orderNo(order.id),date:dateTime(order.completed_at || order.created),
     contactLabel:'Customer',contact:order.customer,enteredBy:order.entered_by,total:order.total,returned:order.returned,due:order.due,payments,
-    items:order.lines.map(line=>({name:line.name,quantity:line.quantity,rate:line.price,amount:line.price*line.quantity,
+    items:order.lines.map(line=>({name:line.name,quantity:line.quantity,rate:line.price,amount:line.price*line.quantity,directions:line.directions,
       batch:order.batches.filter(batch=>batch.product_id===line.product_id).map(batch=>`${batch.lot} × ${batch.quantity}`).join(' · ')}))
   });
 }

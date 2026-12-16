@@ -37,7 +37,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_5"
+SCHEMA_VERSION = "postgres_schema_6"
 
 
 def connect(schema):
@@ -69,13 +69,19 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_5'").fetchone():
+        migrate_order_slips(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+        return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_4'").fetchone():
         migrate_cash_routes(db)
+        migrate_order_slips(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_3'").fetchone():
         migrate_pricing_and_drawers(db)
         migrate_cash_routes(db)
+        migrate_order_slips(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
@@ -83,6 +89,7 @@ def build_schema(db):
         migrate_purchase_fields(db)
         migrate_pricing_and_drawers(db)
         migrate_cash_routes(db)
+        migrate_order_slips(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -154,6 +161,7 @@ def build_schema(db):
     migrate_purchase_fields(db)
     migrate_pricing_and_drawers(db)
     migrate_cash_routes(db)
+    migrate_order_slips(db)
     finance.account_id(db,"income","Sales returns")
     finance.account_id(db,"expense","Purchase returns")
     if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
@@ -221,6 +229,14 @@ def migrate_cash_routes(db):
     """)
 
 
+def migrate_order_slips(db):
+    db.executescript("""
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS slip_type TEXT NOT NULL DEFAULT 'normal'
+            CHECK(slip_type IN ('normal','doctor'));
+        ALTER TABLE order_lines ADD COLUMN IF NOT EXISTS directions TEXT;
+    """)
+
+
 def seed(db):
     db.executemany("INSERT INTO contacts(kind,name,phone,address) VALUES (?,?,?,?)", [
         ("customer", "Ayesha Khan", "0300 0000001", ""), ("customer", "Ahmed Raza", "0300 0000002", ""),
@@ -251,7 +267,7 @@ def seed(db):
             stamp = f"{day}T{9 + index * 2:02d}:20:00+05:00"
             order = db.execute("INSERT INTO orders(customer_id,status,created,paid_at,payment,total) VALUES (?,?,?,?,?,?)",
                                (index+1, "paid", stamp, stamp, "Cash", price*quantity)).lastrowid
-            db.execute("INSERT INTO order_lines VALUES (?,?,?,?)", (order, product, quantity, price))
+            db.execute("INSERT INTO order_lines(order_id,product_id,quantity,price) VALUES (?,?,?,?)", (order, product, quantity, price))
             db.execute("INSERT INTO ledger(kind,category,description,amount,created,source,reference) VALUES (?,?,?,?,?,?,?)",
                        ("income", "Sales", f"Sale #{order}", price*quantity, stamp, "sale", order))
     for index, (customer, status, lines) in enumerate([
@@ -261,7 +277,7 @@ def seed(db):
         stamp = f"{today()}T{10 + index // 2}:{15 + index*4:02d}:00+05:00"
         order = db.execute("INSERT INTO orders(customer_id,status,created,total) VALUES (?,?,?,?)",
                            (customer, status, stamp, total)).lastrowid
-        db.executemany("INSERT INTO order_lines VALUES (?,?,?,?)",
+        db.executemany("INSERT INTO order_lines(order_id,product_id,quantity,price) VALUES (?,?,?,?)",
                        [(order, item, qty, products[item-1][4]) for item, qty in lines])
     stamp = f"{today()}T09:00:00+05:00"
     purchase = db.execute("INSERT INTO purchases(supplier_id,invoice,created,total) VALUES (?,?,?,?)",
@@ -304,6 +320,8 @@ def state(db):
     lines = defaultdict(list)
     for row in records(db, """SELECT l.*,p.name,p.unit FROM order_lines l JOIN products p ON p.id=l.product_id
                           ORDER BY p.name"""):
+        if row["directions"] is not None:
+            row["directions"] = json.loads(row["directions"])
         lines[row["order_id"]].append(row)
     allocations = defaultdict(list)
     for row in records(db, """SELECT a.order_id,a.quantity,b.product_id,b.lot,b.expiry FROM order_batches a
@@ -417,6 +435,7 @@ def staff_state(db, user, modules):
             for order in result["orders"]:
                 for line in order["lines"]:
                     line.pop("price")
+                    line.pop("directions",None)
                 order.pop("total")
                 order.pop("due")
                 order.pop("refund_due")
@@ -528,16 +547,47 @@ def cash_destination(db, data, method, route=None, fallback_drawer=None):
     return treasury.destination(db,method,integer(bank) if bank not in (None,"") else None,drawer)
 
 
+DOSE_TIMES = ("morning","afternoon","evening")
+
+
+def medicine_directions(value):
+    if value is None:
+        return None
+    if not isinstance(value,dict):
+        raise ValueError("Enter valid medication directions.")
+    note = clean(value,"note",False)
+    schedule = {time:clean(value,time,False) for time in DOSE_TIMES}
+    if any(schedule.values()):
+        if not all(re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?",amount) for amount in schedule.values()):
+            raise ValueError("Complete Morning, Afternoon, and Evening with a quantity, or leave all three blank. Use 0 for a skipped time.")
+        doses = {time:Decimal(amount) for time,amount in schedule.items()}
+        if not any(doses.values()):
+            raise ValueError("Enter at least one dose or leave the full schedule blank.")
+        schedule = {time:format(amount.normalize(),"f") for time,amount in doses.items()}
+    else:
+        schedule = None
+    return {"schedule":schedule,"note":note} if schedule or note else None
+
+
 def create_order(db, data):
     customer = contact_id(db,data["customer_id"],"customer") if data.get("customer_id") else None
     channel = data.get("sale_channel","cash_sale")
     if channel not in ("cash_sale","point_of_sale"):
         raise ValueError("Choose Cash Sale or Point of Sale.")
+    slip_type = data.get("slip_type","normal")
+    if slip_type not in ("normal","doctor"):
+        raise ValueError("Choose Normal Slip or Doctor Slip.")
     quantities = defaultdict(int)
     quoted_prices = {}
+    directions_by_product = {}
     for line in line_items(data):
         product_id = integer(line.get("product_id"))
         quantities[product_id] += integer(line.get("quantity"))
+        if slip_type == "doctor":
+            directions = medicine_directions(line.get("directions"))
+            if product_id in directions_by_product and directions_by_product[product_id] != directions:
+                raise ValueError("Use one set of directions per product on a Doctor Slip.")
+            directions_by_product[product_id] = directions
         if "quoted_price" in line:
             quote = line["quoted_price"]
             if type(quote) is not int or quote < 0:
@@ -561,12 +611,14 @@ def create_order(db, data):
             raise accounts.AccountError(f"The price for {product['name']} changed. Reopen New sale to see the current price.",409)
         price = base-apply_percentage(base,data.get("_discount_rate",0))
         total += quantity * price
-        entries.append((product_id,quantity,price))
-    order_id = db.execute("""INSERT INTO orders(customer_id,status,created,total,notes,discount_rate,sale_price_basis,sale_channel)
-                          VALUES (?,?,?,?,?,?,?,?)""",
-                          (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis,channel)).lastrowid
-    db.executemany("INSERT INTO order_lines VALUES (?,?,?,?)", [(order_id,*line) for line in entries])
-    for product_id, quantity, _price in entries:
+        directions = directions_by_product.get(product_id)
+        entries.append((product_id,quantity,price,json.dumps(directions) if directions else None))
+    order_id = db.execute("""INSERT INTO orders(customer_id,status,created,total,notes,discount_rate,sale_price_basis,sale_channel,slip_type)
+                          VALUES (?,?,?,?,?,?,?,?,?)""",
+                          (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis,channel,slip_type)).lastrowid
+    db.executemany("INSERT INTO order_lines(order_id,product_id,quantity,price,directions) VALUES (?,?,?,?,?)",
+                   [(order_id,*line) for line in entries])
+    for product_id, quantity, _price, _directions in entries:
         reserve_batches(db,order_id,product_id,quantity)
     return order_id
 

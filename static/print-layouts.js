@@ -14,6 +14,17 @@ const fonts = {system:'system-ui,sans-serif',sans:'Arial,Helvetica,sans-serif',
   serif:'Georgia,serif',mono:'"Courier New",monospace'};
 const promotion = data => data.theme?.promotion?`<p class="print-promotion">${escapeText(data.theme.promotion)}</p>`:'';
 
+export const doseTimes = {morning:'Morning',afternoon:'Afternoon',evening:'Evening'};
+
+export function printMedicineDirections(directions) {
+  if (!directions?.schedule && !directions?.note) return '';
+  const amounts = directions.schedule;
+  return `<div class="medicine-directions">${amounts?`<strong class="dose-sequence">${Object.keys(doseTimes)
+    .map(time=>escapeText(amounts[time])).join(' + ')}</strong><div class="dose-times">${Object.entries(doseTimes)
+    .map(([time,label])=>`<span>${label} <strong>${escapeText(amounts[time])}</strong></span>`).join('')}</div>`:''}
+    ${directions.note?`<p class="dose-note">${escapeText(directions.note)}</p>`:''}</div>`;
+}
+
 export function pageRule(size, height=paperSizes[size].height, margin=0) {
   return `@page {size: ${paperSizes[size].width}mm ${height}mm; margin: ${margin}mm;}`;
 }
@@ -22,9 +33,10 @@ function invoice(data, size) {
   const narrow = size==='50';
   const lines = data.items.map(item=>{
     const name = escapeText(item.name)+(item.batch?`<small class="item-unit">Batch ${escapeText(item.batch)}</small>`:'');
+    const directions = data.doctorSlip?printMedicineDirections(item.directions):'';
     return narrow?`<li><strong>${name}</strong><div><span>${item.quantity} × ${money(item.rate)}</span>
-      <strong>${money(item.amount)}</strong></div></li>`:
-      `<tr><td><strong>${name}</strong></td><td>${item.quantity}</td><td>${money(item.rate)}</td><td>${money(item.amount)}</td></tr>`;
+      <strong>${money(item.amount)}</strong></div>${directions}</li>`:
+      `<tr><td><strong>${name}</strong>${directions}</td><td>${item.quantity}</td><td>${money(item.rate)}</td><td>${money(item.amount)}</td></tr>`;
   }).join('');
   const detail = narrow?`<ul class="compact-items">${lines}</ul>`:
     `<table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>${lines}</tbody></table>`;
@@ -68,7 +80,7 @@ function ledger(data) {
 export function renderPrintLayout(paper, kind, size, data) {
   const dimensions=paperSizes[size];
   const thermal=kind==='invoice';
-  paper.className='paper '+(thermal?'thermal '+(size==='50'?'narrow':'wide'):'ledger '+size);
+  paper.className='paper '+(thermal?'thermal '+(size==='50'?'narrow':'wide')+(data.doctorSlip?' doctor-slip':''):'ledger '+size);
   paper.style.setProperty('--paper-width',dimensions.width+'mm');
   paper.style.setProperty('--paper-height',dimensions.height+'mm');
   paper.style.setProperty('--print-font',fonts[data.theme?.font] || fonts.system);

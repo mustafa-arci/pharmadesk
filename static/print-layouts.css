@@ -21,7 +21,13 @@
 .thermal .item-unit{display:block;color:#44424a;font-size:.9em;font-weight:400}
 .thermal .compact-items{list-style:none;padding:0;margin:0;border-top:1px dashed #6d6a72}
 .compact-items li{padding:1.1mm 0;border-bottom:1px solid #e5e3e8}
-.compact-items li div{display:flex;justify-content:space-between;gap:1mm}
+.compact-items li>div:not(.medicine-directions){display:flex;justify-content:space-between;gap:1mm}
+.medicine-directions{margin:.8mm 0 .5mm;border:1px solid #c6c0cd;border-radius:1mm;padding:1mm;font-size:.87em;font-weight:400;overflow-wrap:anywhere}
+.dose-sequence{display:block;font-weight:800;margin-bottom:.35mm}
+.dose-times{display:flex;flex-wrap:wrap;gap:.15mm 1.5mm}
+.dose-times span{white-space:nowrap}
+.medicine-directions .dose-note{margin:.5mm 0 0}
+.doctor-slip .sale-title{border-style:solid}
 .sale-total{border-block:1px dashed #5b5961;margin-top:2mm;padding:1.3mm 0}
 .sale-total div{display:flex;justify-content:space-between;gap:2mm}
 .sale-total .grand{font-size:1.08em;font-weight:800;margin-top:.5mm}
