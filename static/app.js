@@ -464,10 +464,11 @@ function salesQueue(fallback,picking,ready) {
       .some(value=>value.toLowerCase().includes(queueSearch.trim().toLowerCase())))
     .sort((a,b)=>a.created.localeCompare(b.created)||a.id-b.id);
   const view=active==='picking'?'sales-picking':active==='ready'?'sales-ready':'sales-active';
+  const empty={picking:'No orders are waiting to be picked.',ready:'No orders are ready for payment.',all:'New orders will appear here until checkout.'}[active];
   return dashboardPanel('Order queue',`<div class="queue-toolbar">${tabs(active,choices,'queue')}
     <label class="searchbox">${icon('search',15)}<input id="queue-search" value="${esc(queueSearch)}"
       aria-label="Search order queue" placeholder="Order, customer, or item"></label></div>
-    ${dashboardOrders(orders.slice(0,8),queueSearch?'No orders match your search.':'No orders in this queue.')}`,
+    ${dashboardOrders(orders.slice(0,8),queueSearch?'No orders match your search.':empty)}`,
     btn(orders.length>8?`View all ${orders.length}`:'View sales','arrow',action(view),'small'),'queue-panel');
 }
 
@@ -633,7 +634,9 @@ function salesPage() {
       <td class="nowrap">${dateLabel(order.created)}<small class="cell-sub">${timeLabel(order.created)}</small></td>
       <td>${order.lines.reduce((sum,line)=>sum+line.quantity,0)}</td><td>${badge(order.status,statusLabels[order.status])}</td>
       ${isStockroom()?'':`<td class="primary-cell nowrap">${cash(order.total)}</td>`}
-      <td class="right">${btn(order.status==='picking'&&canPick()?'Prepare':order.status==='ready'&&canPay()?'Checkout':'View',null,action('order',order.id),'small')}</td></tr>`).join(''),'No orders in this view.')}</section>`;
+      <td class="right">${btn(order.status==='picking'&&canPick()?'Prepare':order.status==='ready'&&canPay()?'Checkout':'View',null,action('order',order.id),
+      order.status==='picking'&&canPick()||order.status==='ready'&&canPay()?'small workbench-cta':'small')}</td></tr>`).join(''),
+      filter.trim()?'No orders match your search.':'No orders in this view.')}</section>`;
 }
 
 function inventoryPage() {
@@ -646,7 +649,7 @@ function inventoryPage() {
   const products = data.products.filter(p=>(!inventoryCategory||p.category.toLowerCase()===inventoryCategory)&&matches(p.name,p.sku,p.category)&&(
     inventoryTab==='all'||(inventoryTab==='low'&&p.available<=p.reorder)||
     expiryMatches.has(p.id)));
-  const headers = ['Product','Category','In stock','Available','Earliest expiry',...(isAdmin()?['Sale price']:[]),''];
+  const headers = ['Product','Category','In stock','Available to sell','Earliest expiry',...(isAdmin()?['Sale price']:[]),''];
   const tools = `<div class="heading-actions">${btn('Categories',null,action('inventory-categories'))}${btn('Bulk add products',null,action('bulk-products'))}
     ${btn('Add product','plus',action('new-product'),'primary')}</div>`;
   const groups = new Map();
@@ -665,9 +668,11 @@ function inventoryPage() {
   }).join('');
   const batchView=inventoryView==='batches';
   const batchList=batchView?inventoryBatchTable(categories,matchesExpiry):'';
-  return heading('Inventory','Track stock levels, batch numbers and medicine expiry dates.',isAdmin()?tools:'')+
-    `<section class="panel"><div class="list-toolbar">${tabs(inventoryView,[['batches','By batch'],['products','By product']],'inventory-view')}
-    ${tabs(inventoryTab,[['all',batchView?'All batches':'All products'],['low','Low stock'],['expiry','Expiring soon'],['expired','Expired']], 'inventory')}
+  return heading('Inventory','Find products, check batches, and see what’s available to sell.',isAdmin()?tools:'')+
+    `<section class="panel inventory-list"><div class="list-toolbar inventory-view-bar">
+    ${tabs(inventoryView,[['batches','By batch'],['products','By product']],'inventory-view')}
+    <p class="form-help">${batchView?'One row per batch.':'Combined stock across all batches.'} Available to sell counts unexpired, unreserved units.</p></div>
+    <div class="list-toolbar">${tabs(inventoryTab,[['all',batchView?'All batches':'All products'],['low','Low stock'],['expiry','Expiring soon'],['expired','Expired']], 'inventory')}
     <div class="heading-actions"><label class="select-wrap"><span class="sr-only">Inventory category</span><select id="inventory-category" aria-label="Inventory category">
     ${option('','All categories',!inventoryCategory)}${categories.map(([key,name])=>option(key,name,key===inventoryCategory)).join('')}</select></label>
     ${searchBox(batchView?'Search product, SKU or batch…':'Search products or SKU…')}</div></div>${batchView?batchList:table(headers,rows,'No products in this view.')}</section>`;
@@ -688,7 +693,7 @@ function inventoryBatchTable(categories,matchesExpiry) {
     groups.get(category).push({batch,product});
   }
   const manage=isAdmin();
-  const headers=['Product','Batch','Expiry','In stock','Reserved','Available',...(manage?['Unit cost']:[]),''];
+  const headers=['Product','Batch','Expiry','In stock','Reserved','Available to sell',...(manage?['Unit cost']:[]),''];
   const rows=categories.filter(([key])=>groups.has(key)).map(([key,name])=>{
     const items=groups.get(key);
     return `<tr class="inventory-group"><th scope="row" colspan="${headers.length}">${esc(name)} <span>${items.length} ${items.length===1?'batch':'batches'}</span></th></tr>`+
@@ -696,8 +701,8 @@ function inventoryBatchTable(categories,matchesExpiry) {
         const expired=batch.expiry<data.today;
         const available=expired?0:Math.max(0,batch.quantity-batch.reserved);
         return `<tr><td><strong class="primary-cell">${esc(product.name)}</strong><small class="cell-sub">${esc(product.sku)} · ${esc(product.unit)}</small></td>
-          <td class="primary-cell">${esc(batch.lot)}</td><td>${dateLabel(batch.expiry)}${expired?'<small class="cell-sub">Expired</small>':''}</td>
-          <td>${fmt.format(batch.quantity)}</td><td>${fmt.format(batch.reserved)}</td><td>${fmt.format(available)}</td>
+          <td class="primary-cell">${esc(batch.lot)}</td><td>${dateLabel(batch.expiry)}${expired?`<small class="cell-sub">${badge('cancelled','Expired')}</small>`:''}</td>
+          <td>${fmt.format(batch.quantity)}</td><td>${fmt.format(batch.reserved)}</td><td class="primary-cell">${fmt.format(available)}</td>
           ${manage?`<td class="nowrap">${cash(batch.cost)}</td>`:''}<td class="right">${btn('Product',null,action('product-details',product.id),'small')}
           ${manage?btn('Adjust',null,action('adjust',batch.id),'small'):''}</td></tr>`;
       }).join('');
@@ -707,15 +712,16 @@ function inventoryBatchTable(categories,matchesExpiry) {
 
 function purchasesPage() {
   const drafts=(data.purchase_drafts||[]).filter(draft=>matches(draft.invoice,draft.supplier));
-  const draftPanel=drafts.length?`<section class="panel"><div class="list-toolbar"><h2>Purchase drafts</h2></div>
+  const draftPanel=drafts.length?`<section class="panel"><div class="list-toolbar"><div><h2>Purchase drafts</h2><p class="form-help">Review and post these to add the received stock.</p></div></div>
     ${table(['Invoice','Supplier','Updated','Total',''],drafts.map(draft=>`<tr><td class="primary-cell">${esc(draft.invoice)}</td>
     <td>${esc(draft.supplier)}</td><td>${dateTime(draft.updated)}</td><td class="nowrap">${cash(draft.total)}</td>
     <td class="right">${btn('Edit draft','edit',action('edit-purchase-draft',draft.id),'small')}</td></tr>`).join(''))}</section>`:'';
-  return heading('Purchases','Receive supplier stock and review purchase invoices.',btn('Receive stock','plus',action('new-purchase'),'primary'))+draftPanel+
-    `<section class="panel"><div class="list-toolbar"><h2>Purchase history</h2>${searchBox('Search supplier or invoice…')}</div>
+  return heading('Purchases','Receive supplier stock, finish drafts, and review posted invoices.',btn('Receive stock','plus',action('new-purchase'),'primary'))+
+    `<div class="purchase-list-search">${searchBox('Search supplier or invoice…')}</div><div class="purchase-list">${draftPanel}
+    <section class="panel"><div class="list-toolbar"><h2>Posted purchases</h2></div>
     ${table(['Invoice','Supplier','Received','Units','Payment','Total','Balance due',''],data.purchases.filter(p=>matches(p.invoice,p.supplier,p.entered_by)).map(p=>`<tr><td class="primary-cell">${esc(p.invoice)}${invoiceOrigin(p.entered_by)}</td>
     <td>${esc(p.supplier)}</td><td>${dateLabel(p.created)}</td><td>${p.lines.reduce((n,l)=>n+l.quantity,0)}</td><td>${purchaseStatus(p)}</td>
-    <td class="primary-cell nowrap">${cash(p.total)}</td><td class="nowrap">${cash(p.due)}</td><td class="right">${btn('View',null,action('purchase',p.id),'small')}</td></tr>`).join(''),'No purchases found.')}</section>`;
+    <td class="primary-cell nowrap">${cash(p.total)}</td><td class="nowrap">${cash(p.due)}</td><td class="right">${btn('View',null,action('purchase',p.id),'small')}</td></tr>`).join(''),'No posted purchases found.')}</section></div>`;
 }
 
 function purchaseStatus(purchase) {
@@ -1114,6 +1120,11 @@ function modal(title, description, body, onSubmit, submitLabel='Save', wide=fals
     event.preventDefault();
     onSubmit?.(event.currentTarget,event.submitter);
   });
+  dialog.querySelector('form').addEventListener('invalid',event=>{
+    for (let disclosure=event.target.closest('details');disclosure;disclosure=disclosure.parentElement.closest('details')) {
+      disclosure.open=true;
+    }
+  },true);
   const first=[...dialog.querySelectorAll('.modal-body input,.modal-body select,.modal-body textarea')]
     .find(field=>!field.matches(':disabled,[type="hidden"],[readonly]')&&!field.closest('[hidden]'));
   (first||dialog.querySelector('#modal-title')).focus({preventScroll:true});
@@ -1249,16 +1260,22 @@ function orderForm(productId) {
   const available = data.products.filter(p=>p.available>0);
   const customers = data.contacts.filter(c=>c.kind==='customer');
   const bases = data.sale_price_bases||[];
-  modal('New sale','Enter the medicines and send the order to the stockroom.',`
-    <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
-    <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
-    <label>Slip format<select name="slip_type">${option('normal','Normal Slip')}${option('doctor','Doctor Slip')}</select></label>
-    ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
-    <div class="section-label">Order items</div><div id="lines"></div>
-    ${btn('Add item','plus',action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}
-    ${data.discount_limit?textField('discount','Sale discount (%)',0,`type="number" min="0" max="${data.discount_limit/100}" step="0.01"`):''}
-    ${textField('notes','Order notes (optional)','','maxlength="250" placeholder="Add a note for the stockroom"')}
-    <div class="order-total">Order total <strong id="line-total">Rs 0</strong></div>`,form=>{
+  modal('New sale','Add medicines, then send the order to the stockroom.',`
+    <div class="transaction-basics">
+      <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
+      <label>Slip format<select name="slip_type">${option('normal','Normal Slip')}${option('doctor','Doctor Slip')}</select></label>
+      ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
+    </div>
+    <section class="transaction-section" aria-labelledby="sale-items-heading">
+      <div class="transaction-section-head"><h3 id="sale-items-heading">Medicines</h3><p class="form-help">Type a name or scan a barcode.</p></div>
+      <div id="lines"></div><div class="heading-actions">${btn('Add item','plus',action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}</div>
+    </section>
+    <details class="form-disclosure" id="sale-options"><summary>Sale options <small>Sale type, ${data.discount_limit?'discount and ':''}stockroom note</small></summary>
+      <div class="form-disclosure-body"><div class="form-grid">
+      <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
+      ${data.discount_limit?textField('discount','Sale discount (%)',0,`type="number" min="0" max="${data.discount_limit/100}" step="0.01"`):''}</div>
+      ${textField('notes','Stockroom note','','maxlength="250"')}</div></details>
+    <div class="order-total transaction-total">Order total <strong id="line-total">Rs 0</strong></div>`,form=>{
       const lines = readSaleLines(available);
       if (!lines) return;
       const fields=formData(form);
@@ -1281,15 +1298,19 @@ function purchaseForm(productId,draft) {
     dialog.querySelector('#purchase-add-product')?.addEventListener('click',()=>productForm(undefined,result=>purchaseForm(result.id)));
     return;
   }
-  modal(draft?.id?'Edit purchase draft':'Receive stock','Stock and supplier balances update when you post the purchase.',`
-    <div class="form-grid"><label>Supplier<select name="supplier_id" aria-label="Supplier" required>${option('','Choose a supplier')}${suppliers.map(c=>option(c.id,c.name,c.id===draft?.supplier_id)).join('')}</select></label>
+  modal(draft?.id?'Edit purchase draft':'Receive stock','Enter the supplier invoice and the batches that arrived.',`
+    <div class="transaction-basics"><label>Supplier<select name="supplier_id" aria-label="Supplier" required>${option('','Choose a supplier')}${suppliers.map(c=>option(c.id,c.name,c.id===draft?.supplier_id)).join('')}</select></label>
     ${textField('invoice','Invoice number',draft?.invoice,'required maxlength="250"')}</div>
-    <div class="section-label">Received items</div><div id="lines"></div>
-    <div class="heading-actions">${btn('Add item','plus',action('add-line'),'small')}${btn('Add new product','plus','id="purchase-add-product"','small')}</div>
-    <p class="form-help">Enter the purchase cost and bonus quantity in the selected unit or pack. Taxes apply after the discount.</p>
-    <div class="order-total">Purchase total <strong id="line-total">Rs 0</strong></div>
-    <label>Supplier payment<select name="payment_status">${option('unpaid','Unpaid',!draft?.paid)}${option('paid','Paid in full',draft?.paid)}</select></label>
-    <fieldset id="purchase-method" hidden disabled>${methodField()}</fieldset>`,(form,submitter)=>{
+    <section class="transaction-section" aria-labelledby="purchase-items-heading">
+      <div class="transaction-section-head"><h3 id="purchase-items-heading">Received batches</h3><p class="form-help">Add one line per batch.</p></div>
+      <div id="lines"></div>
+      <div class="heading-actions">${btn('Add item','plus',action('add-line'),'small')}${btn('Add new product','plus','id="purchase-add-product"','small')}</div>
+    </section>
+    <section class="transaction-payment" aria-labelledby="purchase-payment-heading"><h3 id="purchase-payment-heading">Supplier payment</h3>
+      <label>Payment status<select name="payment_status">${option('unpaid','Unpaid',!draft?.paid)}${option('paid','Paid in full',draft?.paid)}</select></label>
+      <fieldset id="purchase-method" hidden disabled>${methodField()}</fieldset></section>
+    <div class="order-total transaction-total">Purchase total <strong id="line-total">Rs 0</strong></div>
+    <p class="form-help">Save draft to finish later. Post purchase to add stock and update the supplier balance.</p>`,(form,submitter)=>{
       const lines = readSaleLines(data.products,true);
       if (!lines) return;
       const fields = formData(form);
@@ -1377,17 +1398,19 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
   const slipFormat=dialog.querySelector('[name="slip_type"]');
   const lookup=productLookup(products);
   const entry = `<div class="line-item ${purchase?'purchase-line':''}">
-      ${productInput()}${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
-      ${purchase?textField('lot','Batch number','','required maxlength="250"')+textField('expiry','Expiry','','type="date" required min="'+data.today+'"')+textField('cost','Unit cost (Rs)','','type="number" min="0" step="0.01" required'):
+      ${productInput()}${purchase?`<label class="purchase-unit">Buy by<select name="purchase_unit">${option('unit','Units')}${option('pack','Packs')}</select></label>`:''}
+      ${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
+      ${purchase?textField('lot','Batch number','','required maxlength="250"')+textField('expiry','Expiry','','type="date" required min="'+data.today+'"')+textField('cost','<span class="purchase-cost-label">Unit cost (Rs)</span>','','type="number" min="0" step="0.01" required'):
       openReturn?textField('refund_price','Refund per unit (Rs)','','type="number" min="0.01" step="0.01"'):'<div class="line-amount"><small>Amount</small><span>Rs 0</span></div>'}
       <button type="button" class="icon-btn remove-line" aria-label="Remove item">${icon('close',17)}</button>
-      ${purchase?`<div class="purchase-terms"><label>Buy by<select name="purchase_unit">${option('unit','Units')}${option('pack','Packs')}</select></label>
+      ${purchase?`<details class="form-disclosure purchase-extras"><summary>Bonus, discount and tax <small></small></summary><div class="purchase-terms">
       ${textField('bonus','Bonus quantity',0,'type="number" min="0" step="1"')}
       <label>Discount type<select name="discount_kind">${option('amount','Flat PKR')}${option('percent','Percent')}</select></label>
       ${textField('discount','Discount',0,'type="number" min="0" step="0.01"')}
       ${textField('gst','GST (%)',0,'type="number" min="0" max="100" step="0.01"')}
       ${textField('advance_tax','Advance tax (%)',0,'type="number" min="0" max="100" step="0.01"')}
-      <small class="cell-sub purchase-line-summary" aria-live="polite"></small></div>`:''}
+      </div><p class="form-help">Enter bonus in the selected unit or pack. Taxes apply after the discount.</p></details>
+      <small class="cell-sub purchase-line-summary" aria-live="polite"></small>`:''}
       ${slipFormat?`<fieldset class="dose-fields" hidden disabled><legend>Prescribed directions</legend><div class="dose-inputs">
       ${Object.entries(doseTimes).map(([key,label])=>textField(key,label,'','type="number" inputmode="decimal" min="0" max="999" step="0.01"')).join('')}
       ${textField('note','Instructions or duration (optional)','','maxlength="250"')}</div>
@@ -1422,11 +1445,20 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
         const discount=valid&&(value('discount_kind')==='percent'?percent(gross,discountInput):Math.round(discountInput*100));
         const net=valid&&gross-discount;
         const tax=net>=0?percent(net,value('gst'))+percent(net,value('advance_tax')):0;
-        const multiplier=value('purchase_unit')==='pack'?product?.pack_size??1:1;
+        const byPack=value('purchase_unit')==='pack';
+        const costLabel=row.querySelector('.purchase-cost-label');
+        const costText=byPack?'Pack cost (Rs)':'Unit cost (Rs)';
+        if (costLabel.textContent!==costText) costLabel.textContent=costText;
+        const multiplier=byPack?product?.pack_size??1:1;
         const units=(count+Number(value('bonus')))*multiplier;
         const charge=valid&&net>=0?net+tax:0;
         total+=charge;
-        row.querySelector('.purchase-line-summary').textContent=`${fmt.format(units)} units received · ${cash(charge)}`;
+        const extras=[['bonus','Bonus'],['discount','Discount'],['gst','GST'],['advance_tax','Advance tax']]
+          .filter(([name])=>Number(value(name))>0).map(([,label])=>label).join(' · ');
+        row.querySelector('.purchase-extras summary small').textContent=extras;
+        const summary=row.querySelector('.purchase-line-summary');
+        const summaryText=`${fmt.format(units)} units received · ${cash(charge)}`;
+        if (summary.textContent!==summaryText) summary.textContent=summaryText;
       } else {
         total+=gross;
         const amount=row.querySelector('.line-amount span');
@@ -1524,28 +1556,50 @@ function orderDetails(id) {
   const printing = ['paid','credit'].includes(status) && (canPay() || canCreateSale());
   const cancelling = (status==='picking' && staffRight('cancelled')) || (status==='ready' && isAdmin());
   const activityLabels = {picking:'Created',ready:'Prepared',credit:'Completed on account',paid:'Paid',cancelled:'Cancelled',receipt:'Payment received'};
-  const activity = order.activity.length?`<div class="order-activity"><strong>Order activity</strong>
+  const activity = order.activity.length?`<details class="form-disclosure order-activity"><summary>Order activity</summary>
     <ul>${order.activity.map(entry=>`<li>${activityLabels[entry.status]} by ${esc(entry.name)} · ${dateLabel(entry.created)} at ${timeLabel(entry.created)}
-      ${entry.details?` · ${esc(entry.details)}`:''}</li>`).join('')}</ul></div>`:'';
+      ${entry.details?` · ${esc(entry.details)}`:''}</li>`).join('')}</ul></details>`:'';
+  const nextStep = {
+    picking:picking?'Pick the reserved batches, then mark the order ready for payment.':'The stockroom will prepare this order.',
+    ready:paying?'Collect payment and record how the customer paid.':'This order is ready at the cash counter.',
+    paid:printing?'Payment recorded. The slip is ready to print.':'Payment recorded.',
+    credit:'The amount due is on the customer ledger.',
+    cancelled:'This order was cancelled.'
+  }[status];
   modal(orderNo(id),`${esc(order.customer)} · ${dateLabel(order.created)} at ${timeLabel(order.created)}`,`
     ${invoiceOrigin(order.entered_by)}
     <div class="detail-status">${badge(status,statusLabels[status])}${showPrices&&order.slip_type==='doctor'?'<span>Doctor Slip</span>':''}
     ${order.returned?`<span>Returned ${cash(order.returned)} · Net invoice ${cash(order.net_total)}</span>`:''}
     ${status==='paid'?`<span>${order.payment==='On account'?'Settled through the customer ledger':`Payment · ${esc(paymentLabel(order.payment,order.bank||order.cash_drawer))}`}</span>`:''}</div>
-    ${order.notes?`<p class="detail-note">${esc(order.notes)}</p>`:''}
-    <div class="inner-table">${items}</div>${allocations}${showPrices?`<div class="order-total">Total <strong>${cash(order.total)}</strong></div>`:''}
-    ${activity}
+    ${orderProgress(status)}
+    <p class="order-next-step">${nextStep}</p>
+    ${order.notes?`<p class="detail-note"><strong>Stockroom note</strong> ${esc(order.notes)}</p>`:''}
+    ${picking?allocations:''}
+    ${paying?`<section class="transaction-payment" aria-labelledby="order-payment-heading">
+      <h3 id="order-payment-heading">Take payment</h3>
+      <div class="order-total">Amount to collect <strong>${cash(order.total)}</strong></div>${methodField('payment')}</section>`:''}
+    <div class="inner-table">${items}</div>${picking?'':allocations}
+    ${showPrices&&!paying?`<div class="order-total">Total <strong>${cash(order.total)}</strong></div>`:''}
     ${status==='credit'||order.returned?`<div class="order-total">Customer balance due <strong>${cash(order.due)}</strong></div>`:''}
     ${order.refund_due?`<p class="detail-note">Customer refund due ${cash(order.refund_due)}</p>`:''}
     ${isAdmin()&&['paid','credit'].includes(status)?btn('Sales returns','receipt',action('sale-returns',id)):''}
-    ${paying?methodField('payment'):''}
     ${printing?printControls('invoice',order.slip_type==='doctor'?'Print Doctor Slip':status==='paid'?'Print receipt':'Print invoice',action('print-order',id)):''}
     ${status==='ready'&&isAdmin()&&order.customer_id&&order.total>0?btn('Complete on account',null,action('credit-order',id)):''}
     ${status==='credit'&&isAdmin()?btn('Customer ledger','receipt',action('contact-ledger',order.customer_id)):''}
-    ${cancelling?btn('Cancel order',null,action('cancel-order',id),'danger'):''}`,
+    ${cancelling?btn('Cancel order',null,action('cancel-order',id),'danger'):''}
+    ${activity}`,
     picking?()=>submit('order-status',{id,action:'ready'},'Order is ready at the cash counter.'):
     paying?form=>submit('order-status',{id,action:'paid',...formData(form)},'Payment recorded.',()=>orderDetails(id)):null,
     picking?'Mark ready for payment':'Record payment',true);
+}
+
+function orderProgress(status) {
+  if (status==='cancelled') return '';
+  const current = {picking:1,ready:2,paid:3,credit:3}[status];
+  return `<ol class="order-progress" aria-label="Order progress">
+    ${['Order entered','Stockroom','Payment','Complete'].map((label,index)=>
+      `<li ${index===current?'aria-current="step"':index<current?'class="done"':''}>${label}</li>`).join('')}
+    </ol>`;
 }
 
 function pickingBatches(order) {
