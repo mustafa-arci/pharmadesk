@@ -18,6 +18,7 @@ import accounts
 import db as database
 import audit
 import branding
+import controlled
 import finance
 import pricing
 import product_spreadsheet
@@ -38,7 +39,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_7"
+SCHEMA_VERSION = "postgres_schema_8"
 PRODUCT_MEDICINE_FIELDS = ("generic_name","strength","dosage_form","shelf_location")
 
 
@@ -71,19 +72,26 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_7'").fetchone():
+        controlled.migrate(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+        return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_6'").fetchone():
         migrate_medicine_details(db)
+        controlled.migrate(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_5'").fetchone():
         migrate_order_slips(db)
         migrate_medicine_details(db)
+        controlled.migrate(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_4'").fetchone():
         migrate_cash_routes(db)
         migrate_order_slips(db)
         migrate_medicine_details(db)
+        controlled.migrate(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_3'").fetchone():
@@ -91,6 +99,7 @@ def build_schema(db):
         migrate_cash_routes(db)
         migrate_order_slips(db)
         migrate_medicine_details(db)
+        controlled.migrate(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
@@ -100,6 +109,7 @@ def build_schema(db):
         migrate_cash_routes(db)
         migrate_order_slips(db)
         migrate_medicine_details(db)
+        controlled.migrate(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -173,6 +183,7 @@ def build_schema(db):
     migrate_cash_routes(db)
     migrate_order_slips(db)
     migrate_medicine_details(db)
+    controlled.migrate(db)
     finance.account_id(db,"income","Sales returns")
     finance.account_id(db,"expense","Purchase returns")
     if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
@@ -337,7 +348,7 @@ def state(db):
                         LEFT JOIN invoice_origins i ON i.kind='sale' AND i.invoice_id=o.id
                         ORDER BY o.id DESC""")
     lines = defaultdict(list)
-    for row in records(db, """SELECT l.*,p.name,p.unit,p.shelf_location FROM order_lines l JOIN products p ON p.id=l.product_id
+    for row in records(db, """SELECT l.*,p.name,p.unit,p.shelf_location,p.generic_name,p.strength,p.dosage_form FROM order_lines l JOIN products p ON p.id=l.product_id
                           ORDER BY p.name"""):
         if row["directions"] is not None:
             row["directions"] = json.loads(row["directions"])
@@ -386,6 +397,7 @@ def staff_state(db, user, modules):
     result = state(db)
     result["user"] = user
     result["roles"] = accounts.ROLES
+    result["can_approve_controlled"] = controlled.can_approve(db,user)
     group = accounts.staff_group(db,user["id"],role)
     bases = pricing.allowed_bases(role,group) if role == "admin" or (role == "sales" and (not group or "orders" in group["rights"])) else []
     result["sale_price_bases"] = [{"key":basis,"label":pricing.PRICE_LABELS[basis]} for basis in bases]
@@ -464,6 +476,7 @@ def staff_state(db, user, modules):
             {key:value for key,value in batch.items() if key != "cost"}
             for batch in result["batches"]
         ] if role == "stockroom" else []
+    controlled.order_statuses(db,result["orders"],role=="admin" or result["can_approve_controlled"])
     activity = defaultdict(list)
     for entry in records(db, """SELECT order_id,status,created,staff_name name FROM order_activity ORDER BY created,seq"""):
         activity[entry["order_id"]].append(entry)
@@ -616,10 +629,12 @@ def create_order(db, data):
             quoted_prices[product_id] = quote
     total = 0
     entries = []
+    has_controlled = False
     basis = data.get("_sale_price_basis",pricing.DEFAULT_PRICE)
     costs = pricing.stock_costs(db,today(),[basis]) if basis in pricing.COST_BASES else {}
     for product_id, quantity in quantities.items():
         product = product_row(db,product_id)
+        has_controlled = has_controlled or bool(product["controlled"])
         available = sellable(db,product_id)-reserved(db,product_id)
         if quantity > available:
             raise ValueError(f"{product['name']} has {max(0,available)} units available.")
@@ -631,15 +646,29 @@ def create_order(db, data):
         price = base-apply_percentage(base,data.get("_discount_rate",0))
         total += quantity * price
         directions = directions_by_product.get(product_id)
-        entries.append((product_id,quantity,price,json.dumps(directions) if directions else None))
+        entries.append((product_id,quantity,price,json.dumps(directions) if directions else None,product["controlled"]))
+    prescription = controlled_fields(data) if has_controlled else None
     order_id = db.execute("""INSERT INTO orders(customer_id,status,created,total,notes,discount_rate,sale_price_basis,sale_channel,slip_type)
                           VALUES (?,?,?,?,?,?,?,?,?)""",
                           (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis,channel,slip_type)).lastrowid
-    db.executemany("INSERT INTO order_lines(order_id,product_id,quantity,price,directions) VALUES (?,?,?,?,?)",
+    db.executemany("INSERT INTO order_lines(order_id,product_id,quantity,price,directions,controlled) VALUES (?,?,?,?,?,?)",
                    [(order_id,*line) for line in entries])
-    for product_id, quantity, _price, _directions in entries:
+    if prescription:
+        db.execute("INSERT INTO controlled_prescriptions(order_id,prescription_ref,prescriber) VALUES (?,?,?)",
+                   (order_id,prescription["prescription_ref"],prescription["prescriber"]))
+    for product_id, quantity, _price, _directions, _controlled in entries:
         reserve_batches(db,order_id,product_id,quantity)
     return order_id
+
+
+def controlled_fields(data):
+    return {key:clean(data,key) for key in ("prescription_ref","prescriber")}
+
+
+def approve_controlled_order(db, data):
+    identifier=integer(data.get("id"))
+    controlled.approve(db,identifier,controlled_fields(data),data["_actor"],now())
+    return identifier
 
 
 def change_order(db, data):
@@ -649,6 +678,8 @@ def change_order(db, data):
     allowed = {"ready": ("picking",), "paid": ("ready",), "credit": ("ready",), "cancelled": ("picking","ready")}
     if not order or order["status"] not in allowed.get(action,()):
         raise ValueError("This order has already changed or cannot move to that step.")
+    if action in ("ready","paid","credit") and controlled.required(db,identifier) and not controlled.approved(db,identifier):
+        raise accounts.AccountError("Awaiting pharmacist approval.",409)
     batches = records(db, """SELECT a.*,b.expiry,b.cost FROM order_batches a JOIN batches b ON b.id=a.batch_id
                           WHERE a.order_id=?""",(identifier,))
     if action in ("ready","paid","credit") and (not batches or any(batch["expiry"] < today() for batch in batches)):
@@ -1005,6 +1036,8 @@ def save_product(db, data):
     else:
         identifier = insert_product(db,fields)
     save_medicine_details(db,identifier,medicine_details(data))
+    if "controlled" in data:
+        controlled.set_product_flag(db,identifier,data["controlled"])
     if "pack_size" in data:
         db.execute("UPDATE products SET pack_size=? WHERE id=?",(integer(data["pack_size"]),identifier))
     if "manufacturer" in data:
@@ -1338,13 +1371,19 @@ def payment_detail(db, method, account_id=None):
 
 def audit_change(db, user, path, identifier, data):
     stamp = now()
+    if path == "/api/controlled-approval":
+        audit.log(db,user,stamp,"Approved controlled-medicine sale","sale",identifier,audit.order_reference(identifier))
+        return
     if path == "/api/open-sale-returns":
+        controlled.movement(db,controlled.OPEN_RETURN,identifier,"Open sales return",f"OSR-{identifier:04d}",user,stamp)
         audit.log(db,user,stamp,"Recorded open cash return","open sales return",identifier,f"OSR-{identifier:04d}",data["reason"].strip())
         return
     if path in ("/api/orders","/api/order-status"):
         status = "picking" if path == "/api/orders" else data["action"]
         db.execute("""INSERT INTO order_activity(order_id,status,staff_id,created,staff_name)
                    VALUES (?,?,?,?,?)""",(identifier,status,user["id"],stamp,user["name"]))
+        if status in ("paid","credit"):
+            controlled.movement(db,controlled.DISPENSE,identifier,"Dispensed",audit.order_reference(identifier),user,stamp)
         account_id = db.execute("SELECT cash_account_id FROM orders WHERE id=?",(identifier,)).fetchone()[0] if status == "paid" else None
         detail = payment_detail(db,data.get("payment"),account_id) if status == "paid" else ""
         audit.log(db,user,stamp,audit.ORDER_ACTIONS[status],"sale",identifier,audit.order_reference(identifier),detail)
@@ -1359,6 +1398,7 @@ def audit_change(db, user, path, identifier, data):
         reference = audit.order_reference(identifier) if customer else db.execute(
             "SELECT invoice FROM purchases WHERE id=?",(identifier,)).fetchone()[0]
         if path == "/api/purchases":
+            controlled.movement(db,controlled.RECEIPT,identifier,"Received",reference,user,stamp)
             audit.log(db,user,stamp,"Received purchase invoice",kind,identifier,reference)
             if data.get("paid") is not True:
                 return
@@ -1374,8 +1414,12 @@ def audit_change(db, user, path, identifier, data):
         return
     if path == "/api/products":
         sku = db.execute("SELECT sku FROM products WHERE id=?",(identifier,)).fetchone()[0]
-        event = ("Updated product" if data.get("id") else "Added product","product",sku,
-                 f"{data['name']} · {data['category']}")
+        detail = f"{data['name']} · {data['category']}"
+        if "controlled" in data and bool(data["_previous_controlled"]) != data["controlled"]:
+            detail += " · Controlled flag enabled" if data["controlled"] else " · Controlled flag cleared"
+            if data["controlled"]:
+                controlled.movement(db,controlled.SNAPSHOT,identifier,"Opening count",sku,user,stamp)
+        event = ("Updated product" if data.get("id") else "Added product","product",sku,detail)
     elif path == "/api/inventory-categories":
         event = ("Added inventory category","inventory category",data["name"],"")
     elif path == "/api/pharmacy-profile":
@@ -1387,7 +1431,9 @@ def audit_change(db, user, path, identifier, data):
         original = invoice_reference(db,kind,integer(data["invoice_id"]))
         if path == "/api/invoice-returns":
             action = "Recorded sales return" if kind == "sale" else "Recorded purchase return"
-            event = (action,"invoice return",f"{returns.reference(kind,identifier)} · {original}",data["reason"])
+            reference=f"{returns.reference(kind,identifier)} · {original}"
+            controlled.movement(db,controlled.RETURN,identifier,action,reference,user,stamp)
+            event = (action,"invoice return",reference,data["reason"])
         else:
             action = "Refunded customer" if kind == "sale" else "Received supplier refund"
             event = (action,"invoice refund",f"RF-{identifier:04d} · {original}",payment_detail(db,data["method"],data.get("bank_id")))
@@ -1395,6 +1441,7 @@ def audit_change(db, user, path, identifier, data):
         action = "Updated" if data.get("id") else "Added"
         event = (f"{action} {data['kind']}","contact",data["name"],"")
     elif path == "/api/adjustments":
+        controlled.movement(db,controlled.ADJUST,identifier,"Stock adjusted",f"ADJ-{identifier}",user,stamp)
         row = db.execute("""SELECT p.sku,b.lot,a.change,a.reason FROM adjustments a
                           JOIN batches b ON b.id=a.batch_id JOIN products p ON p.id=b.product_id WHERE a.id=?""",
                          (identifier,)).fetchone()
@@ -1431,7 +1478,7 @@ def audit_change(db, user, path, identifier, data):
     audit.log(db,user,stamp,action,entity,identifier,reference,detail)
 
 
-ACTIONS = {"/api/orders":create_order,"/api/order-status":change_order,"/api/purchases":receive_purchase,
+ACTIONS = {"/api/controlled-approval":approve_controlled_order,"/api/orders":create_order,"/api/order-status":change_order,"/api/purchases":receive_purchase,
            "/api/purchase-drafts":save_purchase_draft,
            "/api/inventory-preferences":save_inventory_preferences,
            "/api/staff-groups":save_staff_group,
@@ -1518,7 +1565,7 @@ PRODUCT_IMPORT_ROUTE = "/api/product-import"
 def can_update(db, path, data, role):
     if role == "admin":
         return True
-    if path == "/api/orders":
+    if path in ("/api/orders","/api/controlled-approval"):
         return role == "sales"
     if path == "/api/vouchers":
         return role in accounts.GROUP_RIGHTS
@@ -1629,6 +1676,7 @@ class Handler(BaseHTTPRequestHandler):
         identifier = accounts.save_user(db,data,user)
         group_id = staff_group_id(db,data,identifier)
         db.execute("UPDATE staff_users SET group_id=? WHERE id=?",(group_id,identifier))
+        controlled.set_permission(db,identifier,data["role"],data)
         limit = tenant.get("max_users")
         if limit and db.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0] > limit:
             raise accounts.AccountError(f"Your {tenant['plan_name']} plan allows up to {limit} active staff accounts. "
@@ -1638,6 +1686,8 @@ class Handler(BaseHTTPRequestHandler):
         detail = accounts.ROLES[target["role"]] + (" · Active" if target["active"] else " · Inactive")
         if data.get("id") and data.get("password"):
             detail += " · Password reset"
+        if "can_approve_controlled" in data:
+            detail += " · Controlled approval " + ("enabled" if data["can_approve_controlled"] else "disabled")
         audit.log(db,user,now(),action,"user",identifier,target["username"],detail)
         return {"id":identifier},200,None
 
@@ -1723,7 +1773,7 @@ class Handler(BaseHTTPRequestHandler):
             self.platform_get(path,url.query)
             return
         if path in ("/api/session","/api/state","/api/contact-ledger","/api/activity","/api/reports","/api/reports/pdf",
-                    "/api/pharmacy-profile","/api/invoice-returns","/api/pharmacy-backup"):
+                    "/api/pharmacy-profile","/api/invoice-returns","/api/pharmacy-backup","/api/controlled-register"):
             with database.connect(saas.PLATFORM) as db:
                 db.execute("BEGIN")
                 tenant = self.open_tenant(db,self.pharmacy_slug())
@@ -1754,6 +1804,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(branding.get(db))
                 elif user["role"] != "admin":
                     self.json({"error":"This page is only available to administrators."},403)
+                elif path == "/api/controlled-register":
+                    query=parse_qs(url.query)
+                    try:
+                        self.json(controlled.register(db,integer(query.get("before",[0])[0],0),integer(query.get("product",[0])[0],0)))
+                    except ValueError as error:
+                        self.json({"error":str(error)},400)
                 elif path == "/api/pharmacy-backup":
                     db.execute("BEGIN IMMEDIATE")
                     archive = pharmacy_export(db,tenant["slug"])
@@ -1910,6 +1966,10 @@ class Handler(BaseHTTPRequestHandler):
                         if voucher is None:
                             raise accounts.AccountError("This voucher is unavailable to your staff group.",403)
                         data["_voucher"] = voucher
+                    if path == "/api/controlled-approval":
+                        data["_actor"] = user
+                    if path == "/api/products" and "controlled" in data:
+                        data["_previous_controlled"] = product_row(db,data["id"])["controlled"] if data.get("id") else 0
                     if path == PRODUCT_IMPORT_ROUTE:
                         result, status = import_products(db,data,actor=user)
                         if status == 400:

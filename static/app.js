@@ -134,6 +134,8 @@ const isStockroom = () => data?.user.role==='stockroom';
 const canCreateSale = () => staffRight('orders');
 const canPick = () => staffRight('ready');
 const canPay = () => staffRight('paid');
+const awaitingApproval=order=>order.controlled_review&&!order.controlled_review.approved_at&&['picking','ready'].includes(order.status);
+const orderStatusBadge=order=>awaitingApproval(order)?badge('picking','Awaiting pharmacist approval'):badge(order.status,statusLabels[order.status]);
 const roleDetails = {
   admin:'Manage staff, sales, inventory, purchases, contacts and finances.',
   sales:'Create orders, cancel orders awaiting picking and manage customers.',
@@ -475,11 +477,11 @@ function salesQueue(fallback,picking,ready) {
 function dashboardOrders(orders, empty) {
   const headers=['Order','Customer','Status',...(isStockroom()?[]:['Total']),''];
   return `<div class="workbench-orders">${table(headers,orders.map(order=>{
-    const picking=order.status==='picking'&&canPick();
-    const paying=order.status==='ready'&&canPay();
+    const picking=order.status==='picking'&&canPick()&&!awaitingApproval(order);
+    const paying=order.status==='ready'&&canPay()&&!awaitingApproval(order);
     return `<tr><td class="primary-cell">${orderNo(order.id)}<small class="mobile-customer">${esc(order.customer)}</small><small class="cell-sub order-byline">
       ${timeLabel(order.created)}${order.entered_by?` · ${esc(order.entered_by)}`:''}</small></td>
-      <td>${esc(order.customer)}</td><td>${badge(order.status,statusLabels[order.status])}</td>
+      <td>${esc(order.customer)}</td><td>${orderStatusBadge(order)}</td>
       ${isStockroom()?'':`<td class="primary-cell nowrap">${cash(order.total)}</td>`}
       <td class="right">${btn(picking?'Prepare':paying?'Checkout':'View',null,action('order',order.id),
         picking||paying?'small workbench-cta':'small')}</td></tr>`;
@@ -632,10 +634,10 @@ function salesPage() {
     ${table(headers,orders.map(order=>`<tr>
       <td class="primary-cell">${orderNo(order.id)}${invoiceOrigin(order.entered_by)}</td><td>${esc(order.customer)}</td>
       <td class="nowrap">${dateLabel(order.created)}<small class="cell-sub">${timeLabel(order.created)}</small></td>
-      <td>${order.lines.reduce((sum,line)=>sum+line.quantity,0)}</td><td>${badge(order.status,statusLabels[order.status])}</td>
+      <td>${order.lines.reduce((sum,line)=>sum+line.quantity,0)}</td><td>${orderStatusBadge(order)}</td>
       ${isStockroom()?'':`<td class="primary-cell nowrap">${cash(order.total)}</td>`}
-      <td class="right">${btn(order.status==='picking'&&canPick()?'Prepare':order.status==='ready'&&canPay()?'Checkout':'View',null,action('order',order.id),
-      order.status==='picking'&&canPick()||order.status==='ready'&&canPay()?'small workbench-cta':'small')}</td></tr>`).join(''),
+      <td class="right">${btn(order.status==='picking'&&canPick()&&!awaitingApproval(order)?'Prepare':order.status==='ready'&&canPay()&&!awaitingApproval(order)?'Checkout':'View',null,action('order',order.id),
+      !awaitingApproval(order)&&(order.status==='picking'&&canPick()||order.status==='ready'&&canPay())?'small workbench-cta':'small')}</td></tr>`).join(''),
       filter.trim()?'No orders match your search.':'No orders in this view.')}</section>`;
 }
 
@@ -653,7 +655,7 @@ function inventoryPage() {
     inventoryTab==='all'||(inventoryTab==='low'&&p.available<=p.reorder)||
     expiryMatches.has(p.id)));
   const headers = ['Product','Category','In stock','Available to sell','Earliest expiry',...(isAdmin()?['Sale price']:[]),''];
-  const tools = `<div class="heading-actions">${btn('Categories',null,action('inventory-categories'))}${btn('Bulk add products',null,action('bulk-products'))}
+  const tools = `<div class="heading-actions">${btn('Controlled register',null,action('controlled-register'))}${btn('Categories',null,action('inventory-categories'))}${btn('Bulk add products',null,action('bulk-products'))}
     ${btn('Add product','plus',action('new-product'),'primary')}</div>`;
   const groups = new Map();
   for (const product of products) {
@@ -1276,7 +1278,7 @@ function orderForm(productId, lastOrder) {
   const bases=data.sale_price_bases||[];
   const cart=new Map();
   modal('New sale','Search by brand, generic name, strength or dosage form, or scan a barcode.',`
-    ${lastOrder?`<div class="sale-sent" role="status"><span><strong>${orderNo(lastOrder)}</strong> sent to the stockroom.</span>
+    ${lastOrder?`<div class="sale-sent" role="status"><span><strong>${orderNo(lastOrder)}</strong> ${data.orders.find(order=>order.id===lastOrder)?.controlled_review?'sent for pharmacist approval.':'sent to the stockroom.'}</span>
       ${btn('View order',null,action('order',lastOrder),'small')}</div>`:''}
     <div class="sale-search">${productInput(true)}
       ${btn('Browse medicines',null,action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}</div>
@@ -1290,6 +1292,11 @@ function orderForm(productId, lastOrder) {
       <label>Slip format<select name="slip_type">${option('normal','Normal Slip')}${option('doctor','Doctor Slip')}</select></label>
       ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
     </div>
+    <fieldset id="controlled-prescription" class="transaction-payment" hidden disabled>
+      <legend>Prescription details</legend>
+      <p class="form-help">A pharmacist must approve this order before the stockroom can mark it ready.</p>
+      <div class="form-grid">${controlledFields()}</div>
+    </fieldset>
     <details class="form-disclosure"><summary>Sale options <small>Sale type, ${data.discount_limit?'discount and ':''}stockroom note</small></summary>
       <div class="form-disclosure-body"><div class="form-grid">
       <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
@@ -1308,7 +1315,9 @@ function orderForm(productId, lastOrder) {
         return {product_id:product.id,quantity:row.querySelector('[name="quantity"]').value,quoted_price:product.sale_prices?.[price_basis],
           ...(directions?{directions:Object.fromEntries([...directions.querySelectorAll('input')].map(input=>[input.name,input.value]))}:{})};
       });
-      submit('orders',{...fields,price_basis,lines},'Order sent to the stockroom.',result=>orderForm(undefined,result.id));
+      const needsApproval=lines.some(line=>cart.get(line.product_id)?.product.controlled);
+      submit('orders',{...fields,price_basis,lines},needsApproval?'Order sent for pharmacist approval.':'Order sent to the stockroom.',
+        result=>orderForm(undefined,result.id));
     },'Send to stockroom',true);
   const form=dialog.querySelector('form');
   const search=form.querySelector('.sale-search');
@@ -1332,6 +1341,10 @@ function orderForm(productId, lastOrder) {
       row.querySelector('.sale-line-amount').textContent=price===undefined?'Price unavailable':cash(net);
       total+=net;
     }
+    const needsApproval=[...cart.values()].some(({product})=>product.controlled);
+    const prescription=form.querySelector('#controlled-prescription');
+    prescription.hidden=prescription.disabled=!needsApproval;
+    form.querySelector('[type="submit"]').textContent=needsApproval?'Send for approval':'Send to stockroom';
     form.querySelector('.sale-empty').hidden=cart.size>0;
     form.querySelector('#sale-count').textContent=cart.size?fmt.format(cart.size)+' '+(cart.size===1?'medicine':'medicines'):'';
     form.querySelector('#line-total').textContent=cash(total);
@@ -1346,7 +1359,7 @@ function orderForm(productId, lastOrder) {
         return;
       }
       rows.insertAdjacentHTML('beforeend',`<div class="line-item sale-line" data-product-id="${product.id}">
-        <div class="sale-medicine"><strong>${esc(product.name)}</strong>
+        <div class="sale-medicine"><strong>${esc(product.name)}</strong> ${product.controlled?badge('picking','Controlled'):''}
           ${medicineDescription(product)?`<small class="cell-sub">${esc(medicineDescription(product))}</small>`:''}
           <small class="cell-sub">${esc(product.sku)} · ${fmt.format(product.available)} ${esc(product.unit)} available</small></div>
         ${textField('quantity','Quantity',1,`type="number" min="1" max="${Math.min(product.available,10000000)}" required`)}
@@ -1638,8 +1651,9 @@ function orderDetails(id) {
     ${showPrices&&order.slip_type==='doctor'?printMedicineDirections(l.directions):''}</td><td>${l.quantity} ${esc(l.unit)}</td>${showPrices?`<td>${cash(l.price)}</td><td>${cash(l.price*l.quantity)}</td>`:''}</tr>`).join(''));
   const status = order.status;
   const allocations = status!=='cancelled' && order.batches.length ? pickingBatches(order) : '';
-  const picking = status==='picking' && canPick();
-  const paying = status==='ready' && canPay();
+  const held=awaitingApproval(order);
+  const picking = status==='picking' && canPick() && !held;
+  const paying = status==='ready' && canPay() && !held;
   const printing = ['paid','credit'].includes(status) && (canPay() || canCreateSale());
   const cancelling = (status==='picking' && staffRight('cancelled')) || (status==='ready' && isAdmin());
   const activityLabels = {picking:'Created',ready:'Prepared',credit:'Completed on account',paid:'Paid',cancelled:'Cancelled',receipt:'Payment received'};
@@ -1655,11 +1669,14 @@ function orderDetails(id) {
   }[status];
   modal(orderNo(id),`${esc(order.customer)} · ${dateLabel(order.created)} at ${timeLabel(order.created)}`,`
     ${invoiceOrigin(order.entered_by)}
-    <div class="detail-status">${badge(status,statusLabels[status])}${showPrices&&order.slip_type==='doctor'?'<span>Doctor Slip</span>':''}
+    <div class="detail-status">${orderStatusBadge(order)}${showPrices&&order.slip_type==='doctor'?'<span>Doctor Slip</span>':''}
     ${order.returned?`<span>Returned ${cash(order.returned)} · Net invoice ${cash(order.net_total)}</span>`:''}
     ${status==='paid'?`<span>${order.payment==='On account'?'Settled through the customer ledger':`Payment · ${esc(paymentLabel(order.payment,order.bank||order.cash_drawer))}`}</span>`:''}</div>
     ${orderProgress(status)}
-    <p class="order-next-step">${nextStep}</p>
+    <p class="order-next-step">${held?'An authorized pharmacist must review the prescription before this order can proceed.':nextStep}</p>
+    ${held?`<div class="heading-actions">${data.can_approve_controlled?btn('Review prescription','check',action('controlled-approval',id),'primary'):''}
+      ${btn('Refresh order','refresh',action('refresh-controlled-order',id),'small')}</div>`:''}
+    ${order.controlled_review?.approved_at?`<p class="detail-note">Pharmacist approval by <strong>${esc(order.controlled_review.approver_name)}</strong> · ${dateTime(order.controlled_review.approved_at)}</p>`:''}
     ${order.notes?`<p class="detail-note"><strong>Stockroom note</strong> ${esc(order.notes)}</p>`:''}
     ${picking?allocations:''}
     ${paying?`<section class="transaction-payment" aria-labelledby="order-payment-heading">
@@ -1671,13 +1688,29 @@ function orderDetails(id) {
     ${order.refund_due?`<p class="detail-note">Customer refund due ${cash(order.refund_due)}</p>`:''}
     ${isAdmin()&&['paid','credit'].includes(status)?btn('Sales returns','receipt',action('sale-returns',id)):''}
     ${printing?printControls('invoice',order.slip_type==='doctor'?'Print Doctor Slip':status==='paid'?'Print receipt':'Print invoice',action('print-order',id)):''}
-    ${status==='ready'&&isAdmin()&&order.customer_id&&order.total>0?btn('Complete on account',null,action('credit-order',id)):''}
+    ${status==='ready'&&!held&&isAdmin()&&order.customer_id&&order.total>0?btn('Complete on account',null,action('credit-order',id)):''}
     ${status==='credit'&&isAdmin()?btn('Customer ledger','receipt',action('contact-ledger',order.customer_id)):''}
     ${cancelling?btn('Cancel order',null,action('cancel-order',id),'danger'):''}
     ${activity}`,
     picking?()=>submit('order-status',{id,action:'ready'},'Order is ready at the cash counter.'):
     paying?form=>submit('order-status',{id,action:'paid',...formData(form)},'Payment recorded.',()=>orderDetails(id)):null,
     picking?'Mark ready for payment':'Record payment',true);
+}
+
+function controlledFields(review={}) {
+  return textField('prescription_ref','Prescription reference',review.prescription_ref,'required maxlength="250"')+
+    textField('prescriber','Prescriber name',review.prescriber,'required maxlength="250"');
+}
+
+function reviewControlledOrder(id) {
+  const order=data.orders.find(item=>item.id===id);
+  if (!data.can_approve_controlled||!order||!awaitingApproval(order)) return;
+  modal('Review prescription',`Check the prescription against order ${orderNo(id)} before approving.`,`
+    <div class="inner-table">${table(['Controlled medicine','Quantity'],order.lines.filter(line=>line.controlled)
+      .map(line=>`<tr><td>${esc(line.name)}${medicineDescription(line)?`<small class="cell-sub">${esc(medicineDescription(line))}</small>`:''}</td>
+      <td>${line.quantity} ${esc(line.unit)}</td></tr>`).join(''))}</div>
+    <div class="form-grid">${controlledFields(order.controlled_review)}</div>`,
+    form=>submit('controlled-approval',{id,...formData(form)},'Pharmacist approval recorded.',()=>orderDetails(id)),'Approve order',true);
 }
 
 function orderProgress(status) {
@@ -1948,6 +1981,7 @@ function productForm(id,afterSave,onBack) {
     ${textField('price_2','Sale price 2 (Rs)',item?.price_2==null?'':item.price_2/100,'type="number" min="0" step="0.01"')}
     ${textField('price_3','Sale price 3 (Rs)',item?.price_3==null?'':item.price_3/100,'type="number" min="0" step="0.01"')}
     ${textField('reorder','Reorder level',item?.reorder??10,'required type="number" min="0"')}</div>
+    <label class="return-restock controlled-option"><input type="checkbox" name="controlled" ${item?.controlled?'checked':''}> Controlled medicine · require pharmacist approval</label>
     <details class="form-disclosure" ${item&&(medicineDescription(item)||item.shelf_location)?'open':''}>
       <summary>Medicine details and shelf <small>Optional</small></summary>
       <div class="form-disclosure-body form-grid">
@@ -1957,7 +1991,7 @@ function productForm(id,afterSave,onBack) {
         ${textField('shelf_location','Shelf location',item?.shelf_location,'maxlength="250" placeholder="e.g. A-03"')}
       </div>
     </details>`,
-    form=>submit('products',{...formData(form),id},item?'Product updated.':'Product added.',result=>{
+    form=>submit('products',{...formData(form),id,controlled:form.elements.controlled.checked},item?'Product updated.':'Product added.',result=>{
       if (afterSave) { afterSave(result);return; }
       navigate('inventory');
       if (!item && !form.elements.sku.value.trim()) productDetails(result.id);
@@ -2516,10 +2550,11 @@ function userForm(id) {
     <label>Role<select name="role" ${own?'disabled':''}>${Object.entries(data.roles).map(([key,label])=>option(key,label,key===(user?.role||'sales'))).join('')}</select></label>
     <label>Staff group<select name="group_id"></select></label>
     ${user?`<label>Account status<select name="active" ${own?'disabled':''}>${option('yes','Active',user.active)}${option('no','Inactive',!user.active)}</select></label>`:''}</div>
+    <label class="return-restock controlled-option" id="pharmacist-permission"><input type="checkbox" name="can_approve_controlled" ${user?.can_approve_controlled?'checked':''}> Authorize this pharmacist to approve controlled-medicine orders</label>
     ${own?'':textField('password',user?'New password (optional)':'Password','','type="password" minlength="10" maxlength="128" autocomplete="new-password" '+(user?'':'required'))}
     <small class="form-help">${own?'Use My account to change your password.':user?'Leave the password blank to keep the current one.':'Use at least 10 characters. Share the password privately with the staff member.'}</small>`,form=>{
       const fields = formData(form);
-      submit('users',{...fields,id,role:own?user.role:fields.role,active:own || fields.active!=='no'},
+      submit('users',{...fields,id,role:own?user.role:fields.role,active:own || fields.active!=='no',can_approve_controlled:!form.elements.can_approve_controlled.disabled&&form.elements.can_approve_controlled.checked},
         user?'Staff account updated.':'Staff account added.');
     });
   const form=dialog.querySelector('form');
@@ -2529,8 +2564,15 @@ function userForm(id) {
       .filter(group=>group.role===form.elements.role.value)
       .map(group=>option(group.id,group.name,group.id===selected)).join('');
   }
+  function updateApprovalOption() {
+    const role=own?user.role:form.elements.role.value;
+    const disabled=!['admin','sales'].includes(role);
+    form.elements.can_approve_controlled.disabled=disabled;
+    form.querySelector('#pharmacist-permission').hidden=disabled;
+  }
   updateGroupOptions(user?.group_id);
-  form.elements.role.addEventListener('change',()=>updateGroupOptions(null));
+  updateApprovalOption();
+  form.elements.role.addEventListener('change',()=>{updateGroupOptions(null);updateApprovalOption();});
 }
 
 function staffGroupForm(id) {
@@ -2837,7 +2879,52 @@ function editPharmacyProfile() {
   });
 }
 
+function controlledRegister() {
+  if (!isAdmin()) return;
+  modal('Controlled medicine register','Compare recorded balances with the physical count by batch.',`
+    <label>Medicine<select name="register_product">${option('','All medicines')}
+      ${data.products.map(product=>option(product.id,product.name)).join('')}</select></label>
+    <div id="controlled-register-results" aria-live="polite"></div>`,null,'',true);
+  const form=dialog.querySelector('form');
+  const output=form.querySelector('#controlled-register-results');
+  const select=form.elements.register_product;
+  let sequence=0;
+  async function load(before=0) {
+    const request=++sequence;
+    output.textContent='Loading register…';
+    try {
+      const response=await fetch('/api/controlled-register?'+new URLSearchParams({before,product:select.value}));
+      const result=await response.json();
+      if (!response.ok) throw new Error(result.error||'Could not load the register.');
+      if (!output.isConnected||sequence!==request) return;
+      output.innerHTML=`<section><h3>Current recorded stock</h3>
+        ${table(['Medicine','Batch','In stock'],result.balances.map(row=>`<tr><td>${esc(row.name)}</td><td>${esc(row.lot)}</td><td>${fmt.format(row.quantity)}</td></tr>`).join(''),'No controlled stock matches this filter.')}</section>
+        <section><h3>Register entries</h3>${table(['Time / staff','Medicine / batch','Movement / reference','Quantity','Stock change','Stock after'],result.entries.map(row=>`<tr>
+          <td>${dateTime(row.created)}<small class="cell-sub">${esc(row.staff_name)}</small></td>
+          <td>${esc(row.product_name)}<small class="cell-sub">${esc(row.batch||'Batch unverified')}</small></td>
+          <td>${esc(row.operation)}<small class="cell-sub">${esc(row.reference)}</small></td>
+          <td>${fmt.format(row.quantity)}</td><td>${row.stock_change>0?'+':''}${fmt.format(row.stock_change)}</td><td>${row.stock_after??'—'}</td>
+        </tr>`).join(''),'No controlled-medicine movements recorded.')}</section>
+        <div class="heading-actions">${before?'<button type="button" class="btn small" id="register-latest">Latest</button>':''}
+        ${result.next?'<button type="button" class="btn small" id="register-older">Older entries</button>':''}</div>`;
+      output.querySelector('#register-latest')?.addEventListener('click',()=>load());
+      output.querySelector('#register-older')?.addEventListener('click',()=>load(result.next));
+    } catch(error) {
+      if (output.isConnected&&sequence===request) output.textContent=error.message;
+    }
+  }
+  select.addEventListener('change',()=>load());
+  load();
+}
+
 const actions = {
+  'controlled-approval':reviewControlledOrder,'controlled-register':controlledRegister,'refresh-controlled-order':async id=>{
+    const trigger=dialog.querySelector('[data-action="refresh-controlled-order"]');
+    try {
+      await refresh();
+      if (trigger?.isConnected&&dialog.open) orderDetails(id);
+    } catch(error) { toast(error.message); }
+  },
   'add-cash-drawer':addCashDrawer,
   'open-sale-returns':openSaleReturns,'new-open-return':openSaleReturnForm,
   'new-staff-group':staffGroupForm,'edit-staff-group':staffGroupForm,

@@ -372,6 +372,12 @@ dialog::backdrop {background:#1e142b83}
 .modal-body .return-quantity {width:72px;min-height:30px;padding:4px}
 .modal-body .return-restock {display:inline-flex;align-items:center;white-space:nowrap}
 .modal-body .return-restock input {width:auto;min-height:0}
+.modal-body .controlled-option {white-space:normal}
+.modal-body .controlled-option[hidden],#controlled-prescription[hidden] {display:none}
+#controlled-prescription {min-width:0;margin:0}
+#controlled-prescription legend {padding:0 4px;font-weight:700;font-size:13px}
+#controlled-register-results {display:grid;gap:12px}
+#controlled-register-results h3 {margin:0 0 6px;font-size:14px}
 .print-settings-preview {border:1px solid var(--line);border-radius:8px;padding:10px}
 .print-settings-preview summary {cursor:pointer;font-size:13px;font-weight:750}
 .preview-controls {margin:10px 0 6px}

@@ -107,8 +107,8 @@ def public_user(row):
 
 
 def users(db):
-    return [dict(public_user(row),group_id=row["group_id"]) for row in db.execute(
-        f"SELECT {PERSON_FIELDS},group_id FROM staff_users ORDER BY name,username")]
+    return [dict(public_user(row),group_id=row["group_id"],can_approve_controlled=bool(row["can_approve_controlled"])) for row in db.execute(
+        f"SELECT {PERSON_FIELDS},group_id,can_approve_controlled FROM staff_users ORDER BY name,username")]
 
 
 def staff_group(db, user, role):
