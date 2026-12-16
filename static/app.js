@@ -1272,14 +1272,16 @@ function setupProductPicker(lines,products,lookup,choose) {
   return open;
 }
 
-function orderForm(productId, lastOrder) {
+function orderForm(productId, lastOrder, exchange) {
   const available=data.products.filter(product=>product.available>0);
   const customers=data.contacts.filter(contact=>contact.kind==='customer');
   const bases=data.sale_price_bases||[];
   const cart=new Map();
-  modal('New sale','Search by brand, generic name, strength or dosage form, or scan a barcode.',`
+  const doctorByDefault=data.print_defaults?.sale_template==='doctor';
+  modal(exchange?'New replacement sale':'New sale','Search by brand, generic name, strength or dosage form, or scan a barcode.',`
     ${lastOrder?`<div class="sale-sent" role="status"><span><strong>${orderNo(lastOrder)}</strong> ${data.orders.find(order=>order.id===lastOrder)?.controlled_review?'sent for pharmacist approval.':'sent to the stockroom.'}</span>
       ${btn('View order',null,action('order',lastOrder),'small')}</div>`:''}
+    ${exchange?`<p class="detail-note">Return credit from <strong>${orderNo(exchange.id)}</strong> · ${cash(exchange.refund_due)} available</p>`:''}
     <div class="sale-search">${productInput(true)}
       ${btn('Browse medicines',null,action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}</div>
     <section class="sale-cart" aria-labelledby="sale-items-heading">
@@ -1288,8 +1290,9 @@ function orderForm(productId, lastOrder) {
       <div id="lines"></div><span class="sr-only" id="cart-status" role="status"></span>
     </section>
     <div class="transaction-basics">
-      <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(contact=>option(contact.id,contact.name)).join('')}</select></label>
-      <label>Slip format<select name="slip_type">${option('normal','Normal Slip')}${option('doctor','Doctor Slip')}</select></label>
+      ${exchange?`<div><small class="form-help">Customer</small><p>${esc(exchange.customer)}</p></div>`:
+        `<label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(contact=>option(contact.id,contact.name)).join('')}</select></label>`}
+      <label>Slip format<select name="slip_type">${option('normal','Normal Slip',!doctorByDefault)}${option('doctor','Doctor Slip',doctorByDefault)}</select></label>
       ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
     </div>
     <fieldset id="controlled-prescription" class="transaction-payment" hidden disabled>
@@ -1302,7 +1305,8 @@ function orderForm(productId, lastOrder) {
       <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
       ${data.discount_limit?textField('discount','Sale discount (%)',0,`type="number" min="0" max="${data.discount_limit/100}" step="0.01"`):''}</div>
       ${textField('notes','Stockroom note','','maxlength="250"')}</div></details>
-    <div class="order-total transaction-total">Order total <strong id="line-total">Rs 0</strong></div>`,form=>{
+    <div class="order-total transaction-total">Order total <strong id="line-total">Rs 0</strong></div>
+    ${exchange?`<div class="detail-status" id="exchange-preview" aria-live="polite"></div>`:''}`,form=>{
       if (picker.value.trim()||!cart.size) {
         picker.setCustomValidity(cart.size?'Select a medicine from the results or clear your search.':'Add a medicine before sending the sale.');
         picker.reportValidity();
@@ -1316,8 +1320,9 @@ function orderForm(productId, lastOrder) {
           ...(directions?{directions:Object.fromEntries([...directions.querySelectorAll('input')].map(input=>[input.name,input.value]))}:{})};
       });
       const needsApproval=lines.some(line=>cart.get(line.product_id)?.product.controlled);
-      submit('orders',{...fields,price_basis,lines},needsApproval?'Order sent for pharmacist approval.':'Order sent to the stockroom.',
-        result=>orderForm(undefined,result.id));
+      const replacement=exchange?{exchange_from:exchange.id,customer_id:exchange.customer_id}:null;
+      submit('orders',{...fields,...replacement,price_basis,lines},needsApproval?'Order sent for pharmacist approval.':'Order sent to the stockroom.',
+        result=>exchange?orderDetails(result.id):orderForm(undefined,result.id));
     },'Send to stockroom',true);
   const form=dialog.querySelector('form');
   const search=form.querySelector('.sale-search');
@@ -1348,6 +1353,11 @@ function orderForm(productId, lastOrder) {
     form.querySelector('.sale-empty').hidden=cart.size>0;
     form.querySelector('#sale-count').textContent=cart.size?fmt.format(cart.size)+' '+(cart.size===1?'medicine':'medicines'):'';
     form.querySelector('#line-total').textContent=cash(total);
+    if (exchange) {
+      const credit=Math.min(total,exchange.refund_due);
+      form.querySelector('#exchange-preview').textContent=
+        `Return credit ${cash(credit)} · Collect ${cash(total-credit)} · Credit left ${cash(exchange.refund_due-credit)}`;
+    }
   }
 
   function add(input,product,scan) {
@@ -1654,6 +1664,8 @@ function orderDetails(id) {
   const held=awaitingApproval(order);
   const picking = status==='picking' && canPick() && !held;
   const paying = status==='ready' && canPay() && !held;
+  const credit=order.exchange_from?Math.min(order.total,order.exchange_available??order.exchange_applied):0;
+  const amountToCollect=order.total-credit;
   const printing = ['paid','credit'].includes(status) && (canPay() || canCreateSale());
   const cancelling = (status==='picking' && staffRight('cancelled')) || (status==='ready' && isAdmin());
   const activityLabels = {picking:'Created',ready:'Prepared',credit:'Completed on account',paid:'Paid',cancelled:'Cancelled',receipt:'Payment received'};
@@ -1675,26 +1687,36 @@ function orderDetails(id) {
     ${orderProgress(status)}
     <p class="order-next-step">${held?'An authorized pharmacist must review the prescription before this order can proceed.':nextStep}</p>
     ${held?`<div class="heading-actions">${data.can_approve_controlled?btn('Review prescription','check',action('controlled-approval',id),'primary'):''}
-      ${btn('Refresh order','refresh',action('refresh-controlled-order',id),'small')}</div>`:''}
+      ${btn('Refresh order','refresh',action('refresh-order-details',id),'small')}</div>`:''}
     ${order.controlled_review?.approved_at?`<p class="detail-note">Pharmacist approval by <strong>${esc(order.controlled_review.approver_name)}</strong> · ${dateTime(order.controlled_review.approved_at)}</p>`:''}
     ${order.notes?`<p class="detail-note"><strong>Stockroom note</strong> ${esc(order.notes)}</p>`:''}
     ${picking?allocations:''}
+    ${order.exchange_from?`<p class="detail-note">Replacement for <strong>${orderNo(order.exchange_from)}</strong>
+      ${showPrices?` · Return credit ${cash(credit)}`:''}</p>`:''}
     ${paying?`<section class="transaction-payment" aria-labelledby="order-payment-heading">
       <h3 id="order-payment-heading">Take payment</h3>
-      <div class="order-total">Amount to collect <strong>${cash(order.total)}</strong></div>${methodField('payment')}</section>`:''}
+      <div class="order-total">Amount to collect <strong>${cash(amountToCollect)}</strong></div>
+      ${!order.exchange_from||amountToCollect?methodField('payment'):'<p class="form-help">Return credit covers the full sale.</p>'}
+      ${order.exchange_from?btn('Refresh credit',null,action('refresh-order-details',id),'small'):''}</section>`:''}
     <div class="inner-table">${items}</div>${picking?'':allocations}
     ${showPrices&&!paying?`<div class="order-total">Total <strong>${cash(order.total)}</strong></div>`:''}
     ${status==='credit'||order.returned?`<div class="order-total">Customer balance due <strong>${cash(order.due)}</strong></div>`:''}
     ${order.refund_due?`<p class="detail-note">Customer refund due ${cash(order.refund_due)}</p>`:''}
     ${isAdmin()&&['paid','credit'].includes(status)?btn('Sales returns','receipt',action('sale-returns',id)):''}
     ${printing?printControls('invoice',order.slip_type==='doctor'?'Print Doctor Slip':status==='paid'?'Print receipt':'Print invoice',action('print-order',id)):''}
-    ${status==='ready'&&!held&&isAdmin()&&order.customer_id&&order.total>0?btn('Complete on account',null,action('credit-order',id)):''}
+    ${status==='ready'&&!held&&!order.exchange_from&&isAdmin()&&order.customer_id&&order.total>0?btn('Complete on account',null,action('credit-order',id)):''}
     ${status==='credit'&&isAdmin()?btn('Customer ledger','receipt',action('contact-ledger',order.customer_id)):''}
     ${cancelling?btn('Cancel order',null,action('cancel-order',id),'danger'):''}
     ${activity}`,
     picking?()=>submit('order-status',{id,action:'ready'},'Order is ready at the cash counter.'):
-    paying?form=>submit('order-status',{id,action:'paid',...formData(form)},'Payment recorded.',()=>orderDetails(id)):null,
-    picking?'Mark ready for payment':'Record payment',true);
+    paying?(form,button)=>submit('order-status',{id,action:'paid',...formData(form),
+      ...(order.exchange_from?{quoted_credit:credit}:{})},amountToCollect?'Payment recorded.':'Replacement completed.',()=>{
+        orderDetails(id);
+        if (button?.value==='print') printReceipt(id);
+      }):null,
+    picking?'Mark ready for payment':order.exchange_from&&!amountToCollect?'Complete replacement':'Record payment',true);
+  if (paying) dialog.querySelector('.modal-footer button[type="submit"]').insertAdjacentHTML('afterend',
+    `<button class="btn" type="submit" value="print">${order.exchange_from&&!amountToCollect?'Complete & print':'Pay & print'}</button>`);
 }
 
 function controlledFields(review={}) {
@@ -1738,11 +1760,12 @@ function pickingBatches(order) {
 }
 
 const printSizes = {invoice:['80','50'],ledger:['a4','a5']};
+const defaultPaper=kind=>data.print_defaults?.[`${kind}_size`]||printSizes[kind][0];
 const dateTime = stamp => `${dateLabel(stamp)} · ${timeLabel(stamp)}`;
 
 function printControls(kind, label, attributes='') {
   return `<div class="print-controls"><label>Paper size<select name="paper_size" aria-label="Paper size">
-    ${printSizes[kind].map(size=>option(size,paperSizes[size].label)).join('')}</select></label>
+    ${printSizes[kind].map(size=>option(size,paperSizes[size].label,size===defaultPaper(kind))).join('')}</select></label>
     ${btn(label,'print',attributes)}</div>`;
 }
 
@@ -1751,7 +1774,7 @@ async function printDocument(kind, payload) {
   const control=dialog.querySelector('[name="paper_size"]');
   const button=dialog.querySelector('.print-controls button');
   const selection=control?.value;
-  const size=printSizes[kind].includes(selection)?selection:printSizes[kind][0];
+  const size=printSizes[kind].includes(selection)?selection:defaultPaper(kind);
   const output=document.querySelector('#print-receipt');
   printPreparing=true;
   if (button) button.disabled=true;
@@ -1788,6 +1811,10 @@ function printReceipt(id) {
   const order=data.orders.find(item=>item.id===id&&['paid','credit'].includes(item.status));
   if (!order || (!canPay() && !canCreateSale())) return;
   const payments=[];
+  if (order.exchange_applied>0) {
+    payments.push({label:`Return credit from ${orderNo(order.exchange_from)}`,value:cash(order.exchange_applied)});
+    payments.push({label:'Amount collected',value:cash(order.total-order.exchange_applied)});
+  }
   if (order.discount_rate) payments.push({label:'Sale discount',value:`${order.discount_rate/100}%`});
   if (order.payment==='On account') {
     payments.push({label:'Payment',value:order.due?'On account':'Settled through customer ledger'});
@@ -1853,13 +1880,20 @@ async function showInvoiceReturns(kind,id) {
       <div class="detail-status"><span>Returned ${cash(result.balance.returned)}</span>
         <span>Invoice balance ${cash(Math.max(0,result.balance.balance))}</span><strong>Refund due ${cash(refund)}</strong></div>
       <div class="heading-actions">${available.length?btn(sale?'New sales return':'New purchase return','plus','id="start-return"','primary'):''}
+        ${sale&&refund?btn('Use credit for replacement','cart','id="start-replacement"','primary'):''}
         ${refund?btn(sale?'Record customer refund':'Record supplier refund',null,'id="start-refund"'):''}</div>
       ${notes?`<label>Return note paper size<select name="paper_size" aria-label="Return note paper size">
-        ${printSizes.invoice.map(size=>option(size,paperSizes[size].label)).join('')}</select></label>${notes}`:'<p>No returns recorded for this invoice.</p>'}
+        ${printSizes.invoice.map(size=>option(size,paperSizes[size].label,size===defaultPaper('invoice'))).join('')}</select></label>${notes}`:'<p>No returns recorded for this invoice.</p>'}
+      ${result.exchanges?.length?`<div class="inner-table">${table(['Replacement invoice','Credit used','Applied by'],
+        result.exchanges.map(item=>`<tr><td>${orderNo(item.target_order_id)}</td><td>${cash(item.amount)}</td><td>${esc(item.staff_name)}</td></tr>`).join(''))}</div>`:''}
       ${refunds?`<div class="inner-table">${table(['Refund','Date','Recorded by','Method','Amount'],refunds)}</div>`:''}`,
       null,'',true);
     const back=()=>showInvoiceReturns(kind,id);
     dialog.querySelector('#start-return')?.addEventListener('click',()=>invoiceReturnForm(kind,id,result.invoice,available,back));
+    dialog.querySelector('#start-replacement')?.addEventListener('click',()=>{
+      const source=data.orders.find(order=>order.id===id);
+      if (source) orderForm(undefined,undefined,{...source,refund_due:refund});
+    });
     dialog.querySelector('#start-refund')?.addEventListener('click',()=>invoiceRefundForm(kind,id,result.invoice,refund,back));
     for (const button of dialog.querySelectorAll('[data-print-return]')) {
       const note=result.returns.find(item=>item.id===Number(button.dataset.printReturn));
@@ -2325,12 +2359,12 @@ async function showContactLedger(id) {
 }
 
 function ledgerActivity(entry,customer) {
-  const labels = customer?{invoice:'Sale',payment:'Payment received',return:'Sales return',refund:'Customer refund'}:
+  const labels = customer?{invoice:'Sale',payment:'Payment received',return:'Sales return',refund:'Customer refund',credit_applied:'Credit applied to replacement'}:
     {invoice:'Purchase invoice',payment:'Payment made',return:'Purchase return',refund:'Supplier refund'};
   return labels[entry.type];
 }
 
-const ledgerIncreasesBalance = entry => ['invoice','refund'].includes(entry.type);
+const ledgerIncreasesBalance = entry => ['invoice','refund','credit_applied'].includes(entry.type);
 
 function printContactLedger(contact,result) {
   if (!isAdmin()) return;
@@ -2743,6 +2777,11 @@ function editPrintSettings() {
   const settings=profile.print_settings;
   const fonts={system:'System default',sans:'Arial / Sans serif',serif:'Georgia / Serif',mono:'Courier / Monospace'};
   modal('Edit print templates','Customize the approved layouts for invoices, return notes, and ledgers.',`
+    <div class="transaction-basics">
+      <label>Default invoice paper<select name="invoice_size">${printSizes.invoice.map(size=>option(size,paperSizes[size].label,size===settings.invoice_size)).join('')}</select></label>
+      <label>Default ledger paper<select name="ledger_size">${printSizes.ledger.map(size=>option(size,paperSizes[size].label,size===settings.ledger_size)).join('')}</select></label>
+      <label>Default sales template<select name="sale_template">${option('normal','Normal Slip',settings.sale_template==='normal')}${option('doctor','Doctor Slip',settings.sale_template==='doctor')}</select></label>
+    </div>
     <div class="form-grid"><label>Print font<select name="font" aria-label="Print font">
       ${Object.entries(fonts).map(([key,label])=>option(key,label,key===settings.font)).join('')}</select></label>
     ${textField('color','Accent color',settings.color,'type="color" required')}</div>
@@ -2755,7 +2794,7 @@ function editPrintSettings() {
       <summary>Preview template</summary>
       <div class="form-grid preview-controls">
         <label>Template<select data-preview-template aria-label="Template">
-          ${Object.entries(templates).map(([key,label])=>option(key,label)).join('')}</select></label>
+          ${Object.entries(templates).map(([key,label])=>option(key,label,key===(settings.sale_template==='doctor'?'doctor':'invoice'))).join('')}</select></label>
         <label>Paper size<select data-preview-size aria-label="Preview paper size"></select></label>
       </div>
       <p class="form-help">Sample transactions with your saved pharmacy details and current template edits.</p>
@@ -2776,7 +2815,8 @@ function editPrintSettings() {
   function paintPreview() {
     const template=type.value;
     const sizes=templateSizes(template);
-    const selected=sizes.includes(paperSize.value)?paperSize.value:sizes[0];
+    const preferred=form.elements[`${templateKind(template)}_size`].value;
+    const selected=sizes.includes(paperSize.value)?paperSize.value:preferred;
     if (paperSize.value!==selected || paperSize.options.length===0) {
       paperSize.innerHTML=sizes.map(size=>option(size,paperSizes[size].label,size===selected)).join('');
     }
@@ -2918,8 +2958,8 @@ function controlledRegister() {
 }
 
 const actions = {
-  'controlled-approval':reviewControlledOrder,'controlled-register':controlledRegister,'refresh-controlled-order':async id=>{
-    const trigger=dialog.querySelector('[data-action="refresh-controlled-order"]');
+  'controlled-approval':reviewControlledOrder,'controlled-register':controlledRegister,'refresh-order-details':async id=>{
+    const trigger=dialog.querySelector('[data-action="refresh-order-details"]');
     try {
       await refresh();
       if (trigger?.isConnected&&dialog.open) orderDetails(id);

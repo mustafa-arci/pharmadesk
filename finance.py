@@ -120,11 +120,18 @@ def contact_ledger(db, contact):
             reference = returns.reference(kind,entry["id"]) if kind_name == "return" else f"RF-{entry['id']:04d}"
             rows.append(dict(entry,type=kind_name,reference=reference,invoice_reference=references[document_id],
                              entered_by=authors[document_id]))
-    order = {"invoice":0,"payment":1,"return":2,"refund":3}
+    if kind == "sale":
+        for item in db.execute("""SELECT e.target_order_id,e.applied_at,e.amount,e.staff_name,e.source_order_id
+            FROM sale_exchanges e JOIN orders o ON o.id=e.source_order_id
+            WHERE o.customer_id=? AND e.applied_at IS NOT NULL AND e.amount>0""",(identifier,)):
+            rows.append({"id":item["target_order_id"],"reference":references[item["target_order_id"]],"created":item["applied_at"],
+                         "amount":item["amount"],"type":"credit_applied","method":"",
+                         "entered_by":item["staff_name"],"invoice_reference":references[item["source_order_id"]]})
+    order = {"invoice":0,"payment":1,"return":2,"refund":3,"credit_applied":4}
     rows.sort(key=lambda row:(row["created"],order[row["type"]],row["id"]))
     balance = 0
     for row in rows:
-        balance += row["amount"] if row["type"] in ("invoice","refund") else -row["amount"]
+        balance += row["amount"] if row["type"] in ("invoice","refund","credit_applied") else -row["amount"]
         row["balance"] = balance
     due = {row["document_id"]:row["balance"] for row in db.execute("""SELECT document_id,balance FROM invoice_balances
                                            WHERE kind=? AND contact_id=? AND balance>0""",(kind,identifier))}

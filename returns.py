@@ -21,6 +21,12 @@ def initialize(db):
         for column in ("order_id","purchase_id"):
             db.execute(f"CREATE INDEX IF NOT EXISTS {table}_{column} ON {table}({column})")
     db.execute("""CREATE INDEX IF NOT EXISTS invoice_return_lines_return ON invoice_return_lines(return_id)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS sale_exchanges(
+        target_order_id INTEGER NOT NULL REFERENCES orders(id) PRIMARY KEY,
+        source_order_id INTEGER NOT NULL REFERENCES orders(id),
+        amount INTEGER NOT NULL DEFAULT 0 CHECK(amount>=0), applied_at TEXT,
+        staff_name TEXT, CHECK(target_order_id<>source_order_id))""")
+    db.execute("CREATE INDEX IF NOT EXISTS sale_exchanges_source ON sale_exchanges(source_order_id)")
     db.execute("""CREATE VIEW IF NOT EXISTS invoice_balances AS
         WITH movements AS (
             SELECT order_id,purchase_id,amount paid,0 returned,0 refunded FROM settlements
@@ -41,7 +47,11 @@ def initialize(db):
             SELECT 'purchase',p.id,p.supplier_id,p.total,COALESCE(b.paid,0),COALESCE(b.returned,0),COALESCE(b.refunded,0)
             FROM purchases p LEFT JOIN buying b ON b.purchase_id=p.id
         )
-        SELECT *,total-returned net,total-returned-paid+refunded balance FROM documents
+        SELECT d.*,total-returned net,total-returned-paid+refunded+COALESCE(e.applied,0) balance
+        FROM documents d LEFT JOIN (
+            SELECT source_order_id,SUM(amount) applied FROM sale_exchanges
+            WHERE applied_at IS NOT NULL GROUP BY source_order_id
+        ) e ON d.kind='sale' AND d.document_id=e.source_order_id
     """)
 
 
@@ -176,4 +186,7 @@ def history(db, kind, identifier):
         LEFT JOIN activity_log a ON a.entity='invoice refund' AND a.entity_id=r.id
         WHERE r.{column}=? ORDER BY r.id DESC
     """,(identifier,))]
-    return {"returns":notes,"refunds":refunds}
+    exchanges = [dict(row) for row in db.execute("""SELECT target_order_id,amount,applied_at,staff_name
+        FROM sale_exchanges WHERE source_order_id=? AND applied_at IS NOT NULL AND amount>0 ORDER BY applied_at DESC""",
+        (identifier,))] if kind == "sale" else []
+    return {"returns":notes,"refunds":refunds,"exchanges":exchanges}

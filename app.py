@@ -39,7 +39,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_8"
+SCHEMA_VERSION = "postgres_schema_9"
 PRODUCT_MEDICINE_FIELDS = ("generic_name","strength","dosage_form","shelf_location")
 
 
@@ -72,19 +72,26 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_8'").fetchone():
+        migrate_exchange_and_print_defaults(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+        return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_7'").fetchone():
         controlled.migrate(db)
+        migrate_exchange_and_print_defaults(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_6'").fetchone():
         migrate_medicine_details(db)
         controlled.migrate(db)
+        migrate_exchange_and_print_defaults(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_5'").fetchone():
         migrate_order_slips(db)
         migrate_medicine_details(db)
         controlled.migrate(db)
+        migrate_exchange_and_print_defaults(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_4'").fetchone():
@@ -92,6 +99,7 @@ def build_schema(db):
         migrate_order_slips(db)
         migrate_medicine_details(db)
         controlled.migrate(db)
+        migrate_exchange_and_print_defaults(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_3'").fetchone():
@@ -100,6 +108,7 @@ def build_schema(db):
         migrate_order_slips(db)
         migrate_medicine_details(db)
         controlled.migrate(db)
+        migrate_exchange_and_print_defaults(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
@@ -110,6 +119,7 @@ def build_schema(db):
         migrate_order_slips(db)
         migrate_medicine_details(db)
         controlled.migrate(db)
+        migrate_exchange_and_print_defaults(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -184,6 +194,7 @@ def build_schema(db):
     migrate_order_slips(db)
     migrate_medicine_details(db)
     controlled.migrate(db)
+    branding.migrate_print_defaults(db)
     finance.account_id(db,"income","Sales returns")
     finance.account_id(db,"expense","Purchase returns")
     if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
@@ -193,6 +204,11 @@ def build_schema(db):
         db.execute("INSERT INTO settings VALUES ('inventory_categories')")
     database.reset_identity_sequences(db)
     db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+
+
+def migrate_exchange_and_print_defaults(db):
+    branding.migrate_print_defaults(db)
+    returns.initialize(db)
 
 
 def migrate_medicine_details(db):
@@ -341,11 +357,13 @@ def state(db):
                         CASE WHEN b.kind='bank' THEN b.name END bank,
                         CASE WHEN b.kind='cash' THEN b.name END cash_drawer,i.entered_by,
                         GREATEST(COALESCE(v.balance,0),0) due,GREATEST(-COALESCE(v.balance,0),0) refund_due,
-                        COALESCE(v.returned,0) returned,COALESCE(v.net,o.total) net_total
+                        COALESCE(v.returned,0) returned,COALESCE(v.net,o.total) net_total,
+                        e.source_order_id exchange_from,e.amount exchange_applied,e.applied_at exchange_settled
                         FROM orders o LEFT JOIN contacts c ON o.customer_id=c.id
                         LEFT JOIN invoice_balances v ON v.kind='sale' AND v.document_id=o.id
                         LEFT JOIN cash_accounts b ON b.id=o.cash_account_id
                         LEFT JOIN invoice_origins i ON i.kind='sale' AND i.invoice_id=o.id
+                        LEFT JOIN sale_exchanges e ON e.target_order_id=o.id
                         ORDER BY o.id DESC""")
     lines = defaultdict(list)
     for row in records(db, """SELECT l.*,p.name,p.unit,p.shelf_location,p.generic_name,p.strength,p.dosage_form FROM order_lines l JOIN products p ON p.id=l.product_id
@@ -357,9 +375,15 @@ def state(db):
     for row in records(db, """SELECT a.order_id,a.quantity,b.product_id,b.lot,b.expiry FROM order_batches a
                           JOIN batches b ON b.id=a.batch_id ORDER BY b.expiry,b.id"""):
         allocations[row["order_id"]].append(row)
+    by_id={order["id"]:order for order in orders}
     for order in orders:
         order["lines"] = lines[order["id"]]
         order["batches"] = allocations[order["id"]]
+        settled=order.pop("exchange_settled")
+        if not order["exchange_from"]:
+            del order["exchange_from"],order["exchange_applied"]
+        elif not settled:
+            order["exchange_available"] = by_id[order["exchange_from"]]["refund_due"]
     purchases = records(db, """SELECT pu.*, c.name supplier,v.paid amount_paid,i.entered_by,
                          GREATEST(v.balance,0) due,GREATEST(-v.balance,0) refund_due,v.returned,v.net net_total FROM purchases pu
                          JOIN contacts c ON pu.supplier_id=c.id JOIN invoice_balances v ON v.kind='purchase' AND v.document_id=pu.id
@@ -397,6 +421,7 @@ def staff_state(db, user, modules):
     result = state(db)
     result["user"] = user
     result["roles"] = accounts.ROLES
+    result["print_defaults"] = branding.print_defaults(db)
     result["can_approve_controlled"] = controlled.can_approve(db,user)
     group = accounts.staff_group(db,user["id"],role)
     bases = pricing.allowed_bases(role,group) if role == "admin" or (role == "sales" and (not group or "orders" in group["rights"])) else []
@@ -472,6 +497,8 @@ def staff_state(db, user, modules):
                 order.pop("refund_due")
                 order.pop("returned")
                 order.pop("net_total")
+                order.pop("exchange_applied",None)
+                order.pop("exchange_available",None)
         result["batches"] = [
             {key:value for key,value in batch.items() if key != "cost"}
             for batch in result["batches"]
@@ -603,10 +630,18 @@ def medicine_directions(value):
 
 def create_order(db, data):
     customer = contact_id(db,data["customer_id"],"customer") if data.get("customer_id") else None
+    exchange_from = None
+    if data.get("exchange_from") not in (None,""):
+        exchange_from=integer(data["exchange_from"])
+        source=returns.invoice_balance(db,"sale",exchange_from)
+        if not source or source["balance"]>=0:
+            raise accounts.AccountError("This invoice has no refund credit available.",409)
+        if customer != source["contact_id"]:
+            raise ValueError("The replacement must use the customer from the original invoice.")
     channel = data.get("sale_channel","cash_sale")
     if channel not in ("cash_sale","point_of_sale"):
         raise ValueError("Choose Cash Sale or Point of Sale.")
-    slip_type = data.get("slip_type","normal")
+    slip_type = data["slip_type"] if "slip_type" in data else branding.print_defaults(db)["sale_template"]
     if slip_type not in ("normal","doctor"):
         raise ValueError("Choose Normal Slip or Doctor Slip.")
     quantities = defaultdict(int)
@@ -653,6 +688,8 @@ def create_order(db, data):
                           (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis,channel,slip_type)).lastrowid
     db.executemany("INSERT INTO order_lines(order_id,product_id,quantity,price,directions,controlled) VALUES (?,?,?,?,?,?)",
                    [(order_id,*line) for line in entries])
+    if exchange_from:
+        db.execute("INSERT INTO sale_exchanges(target_order_id,source_order_id) VALUES (?,?)",(order_id,exchange_from))
     if prescription:
         db.execute("INSERT INTO controlled_prescriptions(order_id,prescription_ref,prescriber) VALUES (?,?,?)",
                    (order_id,prescription["prescription_ref"],prescription["prescriber"]))
@@ -686,8 +723,21 @@ def change_order(db, data):
         raise ValueError("A reserved batch has expired. Cancel the order and create a new one with current stock.")
     if action in ("paid","credit"):
         paid = action == "paid"
-        payment = data.get("payment") if paid else "On account"
-        if paid and payment not in finance.PAYMENT_METHODS:
+        exchange=db.execute("SELECT source_order_id FROM sale_exchanges WHERE target_order_id=?",(identifier,)).fetchone()
+        stamp = now()
+        applied=0
+        if exchange:
+            if not paid:
+                raise ValueError("Settle the replacement at the cash counter.")
+            source=returns.invoice_balance(db,"sale",exchange["source_order_id"])
+            applied=min(order["total"],max(0,-source["balance"]))
+            if integer(data.get("quoted_credit"),0)!=applied:
+                raise accounts.AccountError("The available return credit changed. Refresh the order before taking payment.",409)
+            db.execute("UPDATE sale_exchanges SET amount=?,applied_at=?,staff_name=? WHERE target_order_id=?",
+                       (applied,stamp,data["_payment_actor"],identifier))
+        collected=order["total"]-applied
+        payment = (data.get("payment") if collected or not exchange else "Return credit") if paid else "On account"
+        if paid and (collected or not exchange) and payment not in finance.PAYMENT_METHODS:
             raise ValueError("Choose a payment method.")
         if not paid and (order["customer_id"] is None or order["total"] <= 0):
             raise ValueError("An on-account sale requires a named customer and a positive total.")
@@ -695,16 +745,19 @@ def change_order(db, data):
             db.execute("UPDATE batches SET quantity=quantity-? WHERE id=?", (batch["quantity"],batch["batch_id"]))
             db.execute("UPDATE order_batches SET unit_cost=? WHERE order_id=? AND batch_id=?",
                        (batch["cost"],identifier,batch["batch_id"]))
-        stamp = now()
-        cash_account = cash_destination(db,data,payment,order["sale_channel"]) if paid else None
+        cash_account = cash_destination(db,data,payment,order["sale_channel"]) if paid and (collected or not exchange) else None
         credit_drawer = data.get("_cash_routes",{}).get("credit_sale") if not paid else None
         db.execute("""UPDATE orders SET status=?,payment=?,completed_at=?,paid_at=?,cash_account_id=?,credit_cash_account_id=?
                     WHERE id=?""",(action,payment,stamp,stamp if paid else None,cash_account,credit_drawer,identifier))
         if paid:
             if order["customer_id"] is not None:
-                finance.settlement(db,"customer",identifier,order["total"],payment,stamp,cash_account)
-            ledger(db,"income","Sales",f"Sale #{identifier}",order["total"],"sale",identifier,
-                   method=payment,cash_account=cash_account)
+                if applied:
+                    finance.settlement(db,"customer",identifier,applied,"Return credit",stamp)
+                if collected or not exchange:
+                    finance.settlement(db,"customer",identifier,collected,payment,stamp,cash_account)
+            if collected or not exchange:
+                ledger(db,"income","Sales",f"Sale #{identifier}",collected,"sale",identifier,
+                       method=payment,cash_account=cash_account)
     else:
         db.execute("UPDATE orders SET status=? WHERE id=?", (action,identifier))
     return identifier
@@ -1386,6 +1439,14 @@ def audit_change(db, user, path, identifier, data):
             controlled.movement(db,controlled.DISPENSE,identifier,"Dispensed",audit.order_reference(identifier),user,stamp)
         account_id = db.execute("SELECT cash_account_id FROM orders WHERE id=?",(identifier,)).fetchone()[0] if status == "paid" else None
         detail = payment_detail(db,data.get("payment"),account_id) if status == "paid" else ""
+        if status == "paid":
+            exchange=db.execute("SELECT source_order_id,amount FROM sale_exchanges WHERE target_order_id=?",(identifier,)).fetchone()
+            if exchange and exchange["amount"]:
+                origin=audit.order_reference(exchange["source_order_id"])
+                credit=f"Return credit from {origin} · Rs {Decimal(exchange['amount'])/100:,.2f}"
+                audit.log(db,user,stamp,"Applied return credit","sale",exchange["source_order_id"],origin,
+                          f"{credit} · Replacement {audit.order_reference(identifier)}")
+                detail=" · ".join(filter(None,(detail,credit)))
         audit.log(db,user,stamp,audit.ORDER_ACTIONS[status],"sale",identifier,audit.order_reference(identifier),detail)
         return
     if path == "/api/purchase-drafts":
@@ -1527,6 +1588,8 @@ def post_modules(path, data):
     modules = [POST_MODULES[path]] if path in POST_MODULES else []
     if path == "/api/contacts" and data.get("kind") == "supplier":
         modules.append("purchases")
+    if path == "/api/orders" and data.get("exchange_from") not in (None,""):
+        modules.append("returns")
     return modules
 
 
@@ -1949,7 +2012,11 @@ class Handler(BaseHTTPRequestHandler):
                     right = {"/api/orders":"orders","/api/contacts":"customers","/api/order-status":data.get("action")}.get(path)
                     if right and group and user["role"] != "admin" and right not in group["rights"]:
                         raise accounts.AccountError("Your staff group does not have permission for this action.",403)
+                    if path == "/api/order-status":
+                        data["_payment_actor"]=user["name"]
                     if path == "/api/orders":
+                        if data.get("exchange_from") not in (None,"") and user["role"]!="admin":
+                            raise accounts.AccountError("Only an administrator can start a replacement from a sales return.",403)
                         bases = pricing.allowed_bases(user["role"],group)
                         basis = data.get("price_basis") or (bases[0] if bases else None)
                         if not isinstance(basis,str) or basis not in bases:

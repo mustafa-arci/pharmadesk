@@ -20,17 +20,31 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS print_settings(
         id INTEGER PRIMARY KEY CHECK(id=1), font TEXT NOT NULL, color TEXT NOT NULL,
         invoice_text TEXT NOT NULL, ledger_text TEXT NOT NULL, return_text TEXT NOT NULL, promotion TEXT NOT NULL)""")
-    db.execute("""INSERT OR IGNORE INTO print_settings VALUES (
+    db.execute("""INSERT OR IGNORE INTO print_settings(id,font,color,invoice_text,ledger_text,return_text,promotion) VALUES (
         1,'system','#24202c','Please keep this invoice for your records.',
         'Contact the pharmacy if any invoice or payment needs correction.',
         'Please keep this return note with the original invoice.','Powered by Pharmadesk')""")
+
+
+PRINT_OPTIONS = {"invoice_size":("50","80"),"ledger_size":("a4","a5"),"sale_template":("normal","doctor")}
+
+
+def migrate_print_defaults(db):
+    db.execute("""ALTER TABLE print_settings
+        ADD COLUMN IF NOT EXISTS invoice_size TEXT NOT NULL DEFAULT '80',
+        ADD COLUMN IF NOT EXISTS ledger_size TEXT NOT NULL DEFAULT 'a4',
+        ADD COLUMN IF NOT EXISTS sale_template TEXT NOT NULL DEFAULT 'normal'""")
+
+
+def print_defaults(db):
+    return dict(db.execute("SELECT invoice_size,ledger_size,sale_template FROM print_settings WHERE id=1").fetchone())
 
 
 def get(db):
     row = db.execute("SELECT name,address,phone,logo FROM pharmacy_profile WHERE id=1").fetchone()
     return {"name":row["name"],"address":row["address"],"phone":row["phone"],
             "logo":PNG_PREFIX+base64.b64encode(row["logo"]).decode("ascii") if row["logo"] else None,
-            "print_settings":dict(db.execute("""SELECT font,color,invoice_text,ledger_text,return_text,promotion
+            "print_settings":dict(db.execute("""SELECT font,color,invoice_text,ledger_text,return_text,promotion,invoice_size,ledger_size,sale_template
                                                FROM print_settings WHERE id=1""").fetchone())}
 
 
@@ -46,8 +60,15 @@ def save_print_settings(db, data):
         if not isinstance(value,str) or len(value.strip())>240:
             raise ValueError("Use up to 240 characters in each print text field.")
         fields.append(value.strip())
-    db.execute("""UPDATE print_settings SET font=?,color=?,invoice_text=?,ledger_text=?,return_text=?,promotion=? WHERE id=1""",
-               (font,color,*fields))
+    saved = print_defaults(db)
+    for key,options in PRINT_OPTIONS.items():
+        value = data.get(key,saved[key])
+        if value not in options:
+            raise ValueError("Choose an available default paper size and sales template.")
+        saved[key] = value
+    db.execute("""UPDATE print_settings SET font=?,color=?,invoice_text=?,ledger_text=?,return_text=?,promotion=?,
+                 invoice_size=?,ledger_size=?,sale_template=? WHERE id=1""",
+               (font,color,*fields,*(saved[key] for key in PRINT_OPTIONS)))
     return 1
 
 

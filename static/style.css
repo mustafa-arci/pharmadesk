@@ -126,6 +126,7 @@ dialog {padding:0;border:1px solid var(--line);border-radius:14px;width:min(480p
 dialog.wide {width:min(720px,calc(100% - 28px))}
 dialog::backdrop {background:#1e142b83}
 .modal-head,.modal-footer {padding:15px 18px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.modal-footer:has([value="print"]) {flex-wrap:wrap}
 .modal-head {border-bottom:1px solid var(--line)}
 .modal-head h2 {font-size:20px}
 .modal-body {padding:16px 18px;display:grid;gap:12px}
