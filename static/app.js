@@ -155,7 +155,7 @@ function pageFromHash() {
 
 async function refresh() {
   const sequence = ++stateSequence;
-  const response = await fetch('/api/state');
+  const response = await fetch('/api/state?workspace=1');
   if (sequence !== stateSequence) return;
   if (response.status===401) {
     await loadSession();
@@ -168,13 +168,139 @@ async function refresh() {
   if (!response.ok) throw new Error('Could not load pharmacy data.');
   const next = await response.json();
   if (sequence !== stateSequence) return;
-  if (!data || data.user.role!==next.user.role) salesTab=salesTabs[next.user.role][0];
+  if (!data||data.user.id!==next.user.id||data.user.role!==next.user.role||data.pharmacy?.slug!==next.pharmacy?.slug) {
+    salesTab=salesTabs[next.user.role][0];
+    historyList=null;
+  }
   data = next;
+  for (const records of Object.values(openedRecords)) records.clear();
+  attachCatalog();
   if (data.pharmacy) knownPharmacy = data.pharmacy;
   page = pageFromHash();
   if (location.hash && location.hash!=='#'+page) history.replaceState(null,'','#'+page);
   document.body.classList.remove('signed-out');
   render();
+}
+
+let catalogueCache;
+let catalogueRequest;
+const needsCatalogue=new Set(['inventory','inventory-dashboard','reports']);
+const workspaceLists={sales:'orders',purchases:'purchases',finance:'ledger'};
+let historyList;
+let historyRequest=0;
+const openedRecords={orders:new Map(),purchases:new Map()};
+
+function catalogueKey() {
+  return data&&[data.pharmacy?.slug,data.user.id,data.user.role,data.today,data.catalog_revision,
+    (data.sale_price_bases||[]).map(basis=>basis.key).join(',')].join('/');
+}
+
+function attachCatalog() {
+  if (catalogueCache?.key!==catalogueKey()) return;
+  data.products=catalogueCache.products;
+  data.batches=catalogueCache.batches;
+}
+
+async function workspaceGet(path,query={}) {
+  const response=await fetch(`/api/${path}?`+new URLSearchParams(query));
+  const result=await response.json();
+  if (!response.ok) throw new Error(result.error||'Could not load this workspace data.');
+  return result;
+}
+
+async function ensureCatalogue() {
+  if (!data||data.user.role==='cashier') return;
+  const key=catalogueKey();
+  if (catalogueCache?.key===key) {attachCatalog();return;}
+  if (catalogueRequest?.key===key) return catalogueRequest.promise;
+  async function collect(kind) {
+    const result=[];
+    let after=0;
+    do {
+      const page=await workspaceGet('workspace-catalog',{kind,after});
+      result.push(...page.rows);
+      after=page.next;
+      if (catalogueKey()!==key) return [];
+    } while(after);
+    return result;
+  }
+  const promise=Promise.all([collect('products'),data.user.role==='sales'?[]:collect('batches')]).then(([products,batches])=>{
+    if (catalogueKey()!==key) return;
+    const compare=new Intl.Collator().compare;
+    products.sort((a,b)=>compare(a.name,b.name)||a.id-b.id);
+    batches.sort((a,b)=>a.expiry.localeCompare(b.expiry)||a.id-b.id);
+    catalogueCache={key,products,batches};
+    attachCatalog();
+    if (needsCatalogue.has(page)) render();
+  }).finally(()=>{if (catalogueRequest?.key===key) catalogueRequest=null;});
+  catalogueRequest={key,promise};
+  return promise;
+}
+
+async function requireCatalogue() {
+  const owner=data;
+  try {
+    await ensureCatalogue();
+    return data?.user.id===owner?.user.id&&data?.pharmacy?.slug===owner?.pharmacy?.slug;
+  } catch(error) { toast(error.message);return false; }
+}
+
+function historyKey() {
+  if (!workspaceLists[page]) return '';
+  return [page,filter.trim(),page==='sales'?salesTab:page==='finance'&&financeTab!=='all'?financeTab:''].join('\n');
+}
+
+function historyRows(kind) {
+  return historyList?.kind===kind&&historyList.key===historyKey()&&historyList.rows?historyList.rows:data[kind];
+}
+
+function historyControls(kind) {
+  if (historyList?.kind!==kind||historyList.key!==historyKey()) return '';
+  const {position,next}=historyList;
+  return position||next?`<div class="list-toolbar" aria-label="History pages">
+    ${position?btn('Newer records',null,action('newer-history'),'small'):''}
+    ${next?btn('Older records',null,action('older-history'),'small'):''}</div>`:'';
+}
+
+function refreshHistory(direction=0) {
+  const kind=workspaceLists[page];
+  if (!kind) return;
+  const key=historyKey();
+  if (historyList?.key!==key) historyList={kind,key,position:0,cursors:[0],rows:null};
+  const list=historyList;
+  if (direction===1&&list.next) {
+    list.cursors[++list.position]=list.next;
+  } else if (direction===-1&&list.position) list.position--;
+  if (!direction&&list.requested===stateSequence) return;
+  list.requested=stateSequence;
+  const sequence=++historyRequest;
+  const status=page==='sales'?salesTab:page==='finance'&&financeTab!=='all'?financeTab:'';
+  const before=list.cursors[list.position];
+  workspaceGet('workspace-list',{kind,status,q:filter.trim(),...(before?{before}:{})}).then(result=>{
+    if (sequence!==historyRequest||historyList!==list||historyKey()!==key) return;
+    Object.assign(list,result);
+    render();
+  }).catch(error=>{
+    if (sequence===historyRequest&&historyKey()===key) toast(error.message);
+  });
+}
+
+function workspaceRecord(kind,id) {
+  return data[kind].find(item=>item.id===id)||openedRecords[kind]?.get(id)||historyRows(kind).find(item=>item.id===id);
+}
+
+async function fetchWorkspaceRecord(kind,id,open) {
+  const owner=data;
+  const current=dialog.open?dialog.querySelector('form'):null;
+  try {
+    const result=await workspaceGet('workspace-list',{kind,id});
+    const record=result.rows[0];
+    if (data?.pharmacy?.slug!==owner.pharmacy?.slug||data?.user.id!==owner.user.id) return;
+    if (current?!current.isConnected||!dialog.open:dialog.open) return;
+    if (!record) return toast('This document is unavailable.');
+    openedRecords[kind].set(id,record);
+    open(id);
+  } catch(error) { toast(error.message); }
 }
 
 async function post(path,payload={}) {
@@ -323,7 +449,7 @@ async function signOut() {
   }
 }
 
-async function submit(path, payload, message, after) {
+async function submit(path, payload, message, after, afterWrite) {
   if (requestInProgress) return;
   requestInProgress = true;
   const form = dialog.querySelector('form');
@@ -333,6 +459,7 @@ async function submit(path, payload, message, after) {
   for (const button of buttons) button.disabled = true;
   try {
     const result = await post(path,payload);
+    afterWrite?.();
     dialog.close();
     toast(message);
     try {
@@ -423,10 +550,10 @@ function dashboard() {
   const tiles=[];
   if (isAdmin()) tiles.push(dashboardTile('Collected today',cash(salesCollections()[data.today]||0),'Net of recorded refunds','wallet','violet',action('report-sales')));
   const finished=role==='cashier'?paidToday:completed;
-  if (!isStockroom()) tiles.push(dashboardTile(role==='cashier'?'Paid today':'Completed today',fmt.format(finished.length),
+  if (!isStockroom()) tiles.push(dashboardTile(role==='cashier'?'Paid today':'Completed today',fmt.format((role==='cashier'?data.queue_counts?.paid_today:data.queue_counts?.completed_today)??finished.length),
     role==='cashier'?'Recorded payments':'Completed orders','receipt','blue',action('sales-completed')));
-  if (role!=='cashier') tiles.push(dashboardTile('To pick',fmt.format(picking.length),'Awaiting stockroom','box','amber',action('desk-picking')));
-  tiles.push(dashboardTile('Ready for payment',fmt.format(ready.length),'At the cash counter','check','mint',action('desk-ready')));
+  if (role!=='cashier') tiles.push(dashboardTile('To pick',fmt.format(data.queue_counts?.picking??picking.length),'Awaiting stockroom','box','amber',action('desk-picking')));
+  tiles.push(dashboardTile('Ready for payment',fmt.format(data.queue_counts?.ready??ready.length),'At the cash counter','check','mint',action('desk-ready')));
   const shortcuts=[];
   if (canCreateSale()) shortcuts.push(['Add customer','users','new-customer'],['Customers','users','go-customers']);
   if (isAdmin()) shortcuts.push(['Sales report','trend','report-sales'],['Sales returns report','refresh','report-sales-returns'],
@@ -434,6 +561,7 @@ function dashboard() {
   if (!canCreateSale()) shortcuts.push(['Open sales list','receipt','go-sales']);
   if (isStockroom()) shortcuts.push(['Inventory dashboard','stack','go-inventory-dashboard'],['Browse inventory','box','go-inventory']);
   if (role==='cashier') shortcuts.push(['Paid orders','check','sales-completed']);
+  if (data.can_close_cash&&has('finance')) shortcuts.push(['Close cash shift','wallet','cash-closing']);
   if (data.voucher_templates?.length) shortcuts.push(['Post cash voucher','wallet','post-voucher']);
   const recent=[...data.orders].filter(order=>order.completed_at).sort((a,b)=>b.completed_at.localeCompare(a.completed_at) || b.id-a.id);
   const finance=isAdmin()?dashboardPanel('Collections',chart(),
@@ -580,6 +708,7 @@ function metric(label,value,image,color,detail) {
 }
 
 function salesCollections() {
+  if (data.collections) return data.collections;
   const totals = {};
   for (const entry of data.ledger) {
     if (!['sale','customer_payment','sales_return_refund','open_sale_return'].includes(entry.source)) continue;
@@ -623,7 +752,7 @@ function salesPage() {
     stockroom:['Stockroom','Pick the reserved batches and send the order to the cash counter.'],
     cashier:['Cash counter','Collect payment for orders prepared by the stockroom.']
   }[role];
-  const orders = data.orders.filter(order=>(salesTab==='active'?['picking','ready'].includes(order.status):
+  const orders = historyRows('orders').filter(order=>(salesTab==='active'?['picking','ready'].includes(order.status):
     salesTab==='completed'?['paid','credit'].includes(order.status):order.status===salesTab)
     && matches(orderNo(order.id),order.customer,order.entered_by,...order.lines.map(line=>line.name)));
   const headers = ['Order','Customer','Created','Items','Status',...(isStockroom()?[]:['Total']),''];
@@ -638,7 +767,7 @@ function salesPage() {
       ${isStockroom()?'':`<td class="primary-cell nowrap">${cash(order.total)}</td>`}
       <td class="right">${btn(order.status==='picking'&&canPick()&&!awaitingApproval(order)?'Prepare':order.status==='ready'&&canPay()&&!awaitingApproval(order)?'Checkout':'View',null,action('order',order.id),
       !awaitingApproval(order)&&(order.status==='picking'&&canPick()||order.status==='ready'&&canPay())?'small workbench-cta':'small')}</td></tr>`).join(''),
-      filter.trim()?'No orders match your search.':'No orders in this view.')}</section>`;
+      filter.trim()?'No orders match your search.':'No orders in this view.')}${historyControls('orders')}</section>`;
 }
 
 function inventoryPage() {
@@ -721,12 +850,13 @@ function purchasesPage() {
     ${table(['Invoice','Supplier','Updated','Total',''],drafts.map(draft=>`<tr><td class="primary-cell">${esc(draft.invoice)}</td>
     <td>${esc(draft.supplier)}</td><td>${dateTime(draft.updated)}</td><td class="nowrap">${cash(draft.total)}</td>
     <td class="right">${btn('Edit draft','edit',action('edit-purchase-draft',draft.id),'small')}</td></tr>`).join(''))}</section>`:'';
-  return heading('Purchases','Receive supplier stock, finish drafts, and review posted invoices.',btn('Receive stock','plus',action('new-purchase'),'primary'))+
+  return heading('Purchases','Receive supplier stock, finish drafts, and review posted invoices.',
+    `<div class="heading-actions">${btn('Bulk receive','upload',action('bulk-receive'))}${btn('Receive stock','plus',action('new-purchase'),'primary')}</div>`)+
     `<div class="purchase-list-search">${searchBox('Search supplier or invoice…')}</div><div class="purchase-list">${draftPanel}
     <section class="panel"><div class="list-toolbar"><h2>Posted purchases</h2></div>
-    ${table(['Invoice','Supplier','Received','Units','Payment','Total','Balance due',''],data.purchases.filter(p=>matches(p.invoice,p.supplier,p.entered_by)).map(p=>`<tr><td class="primary-cell">${esc(p.invoice)}${invoiceOrigin(p.entered_by)}</td>
+    ${table(['Invoice','Supplier','Received','Units','Payment','Total','Balance due',''],historyRows('purchases').filter(p=>matches(p.invoice,p.supplier,p.entered_by)).map(p=>`<tr><td class="primary-cell">${esc(p.invoice)}${invoiceOrigin(p.entered_by)}</td>
     <td>${esc(p.supplier)}</td><td>${dateLabel(p.created)}</td><td>${p.lines.reduce((n,l)=>n+l.quantity,0)}</td><td>${purchaseStatus(p)}</td>
-    <td class="primary-cell nowrap">${cash(p.total)}</td><td class="nowrap">${cash(p.due)}</td><td class="right">${btn('View',null,action('purchase',p.id),'small')}</td></tr>`).join(''),'No posted purchases found.')}</section></div>`;
+    <td class="primary-cell nowrap">${cash(p.total)}</td><td class="nowrap">${cash(p.due)}</td><td class="right">${btn('View',null,action('purchase',p.id),'small')}</td></tr>`).join(''),'No posted purchases found.')}${historyControls('purchases')}</section></div>`;
 }
 
 function purchaseStatus(purchase) {
@@ -736,12 +866,12 @@ function purchaseStatus(purchase) {
 }
 
 function financePage() {
-  const income = data.ledger.filter(l=>l.kind==='income'&&l.created.startsWith(data.today)).reduce((n,l)=>n+l.amount,0);
-  const expense = data.ledger.filter(l=>l.kind==='expense'&&l.created.startsWith(data.today)).reduce((n,l)=>n+l.amount,0);
-  const capital = data.ledger.filter(l=>l.kind==='equity'&&l.created.startsWith(data.today)).reduce((n,l)=>n+l.amount,0);
-  const entries = data.ledger.filter(l=>(financeTab==='all'||financeTab===l.kind)&&matches(l.description,l.account,financeHeads[l.kind],l.entered_by));
+  const income = data.finance_today?.income??data.ledger.filter(l=>l.kind==='income'&&l.created.startsWith(data.today)).reduce((n,l)=>n+l.amount,0);
+  const expense = data.finance_today?.expense??data.ledger.filter(l=>l.kind==='expense'&&l.created.startsWith(data.today)).reduce((n,l)=>n+l.amount,0);
+  const capital = data.finance_today?.equity??data.ledger.filter(l=>l.kind==='equity'&&l.created.startsWith(data.today)).reduce((n,l)=>n+l.amount,0);
+  const entries = historyRows('ledger').filter(l=>(financeTab==='all'||financeTab===l.kind)&&matches(l.description,l.account,financeHeads[l.kind],l.entered_by));
   return heading('Income & expenses','Review cash activity and manage the accounts used for each entry.',`<div class="heading-actions">
-    ${btn('Accounts',null,action('finance-accounts'))}${btn('Voucher templates',null,action('voucher-templates'))}
+    ${btn('Cash closing','wallet',action('cash-closing'))}${btn('Accounts',null,action('finance-accounts'))}${btn('Voucher templates',null,action('voucher-templates'))}
     ${data.voucher_templates?.length?btn('Post voucher',null,action('post-voucher')):''}${btn('Add income','plus',action('new-income'))}${btn('Add expense','plus',action('new-expense'))}
     ${btn('Add capital','plus',action('new-capital'),'primary')}</div>`)+
     `<div class="metrics">${metric('Income today',cash(income),'wallet','mint','Sales collections and other income')}${metric('Expenses today',cash(expense),'receipt','amber','Supplier payments and other expenses')}
@@ -750,7 +880,7 @@ function financePage() {
     <section class="panel"><div class="list-toolbar">${tabs(financeTab,[['all','All transactions'],['income','Income'],['expense','Expenses'],['equity','Equity / capital']],'finance')}${searchBox('Search transactions…')}</div>
     ${table(['Description','Account','Date','Head','Payment','Amount'],entries.map(l=>`<tr><td class="primary-cell">${esc(l.description)}${['sale','purchase','customer_payment','supplier_payment','sales_return_refund','purchase_return_refund'].includes(l.source)?invoiceOrigin(l.entered_by):''}${l.kind==='equity'?`<small class="cell-sub">${l.amount<0?'Withdrawal':'Contribution'}</small>`:''}</td><td>${esc(l.account)}</td>
     <td>${dateLabel(l.created)}</td><td>${badge({income:'paid',expense:'picking',equity:'ready'}[l.kind],financeHeads[l.kind])}</td>
-    <td>${esc(paymentLabel(l.payment_method,l.bank||l.cash_drawer)||'—')}</td><td class="primary-cell nowrap">${cash(l.amount)}</td></tr>`).join(''),'No transactions found.')}</section>`;
+    <td>${esc(paymentLabel(l.payment_method,l.bank||l.cash_drawer)||'—')}</td><td class="primary-cell nowrap">${cash(l.amount)}</td></tr>`).join(''),'No transactions found.')}${historyControls('ledger')}</section>`;
 }
 
 function paymentLabel(method, bank) {
@@ -1064,6 +1194,11 @@ const pages = {dashboard,'inventory-dashboard':inventoryDashboard,sales:salesPag
 function render() {
   const focused = rememberWorkspaceFocus();
   renderNav();
+  if (needsCatalogue.has(page)&&catalogueCache?.key!==catalogueKey()&&data.user.role!=='cashier') {
+    main.innerHTML='<p class="empty" role="status">Loading the medicine catalogue…</p>';
+    ensureCatalogue().catch(error=>{if (needsCatalogue.has(page)) main.textContent=error.message;});
+    return;
+  }
   document.querySelector('#subscription-banner').innerHTML = subscriptionNotice(data.subscription,isAdmin());
   main.classList.toggle('workbench',page==='dashboard'||page==='inventory-dashboard');
   const loadedPanel={activity:'#activity-results',reports:'#report-form',settings:'#pharmacy-profile'}[page];
@@ -1074,6 +1209,7 @@ function render() {
     if (page==='settings') loadPharmacySettings();
   }
   if (focused&&!focused.element.isConnected) restoreWorkspaceFocus(focused);
+  refreshHistory();
 }
 
 function rememberWorkspaceFocus(element=document.activeElement) {
@@ -1137,6 +1273,8 @@ function modal(title, description, body, onSubmit, submitLabel='Save', wide=fals
 
 dialog.addEventListener('close',()=>{
   if (dialog.open) return;
+  const key=dialog.querySelector('form')?.dataset.saleDraft;
+  if (key&&readSaleDraft(key)) toast('Sale saved in this tab. Open New sale to resume.');
   restoreWorkspaceFocus(dialogOrigin);
   dialogOrigin=null;
 });
@@ -1272,7 +1410,41 @@ function setupProductPicker(lines,products,lookup,choose) {
   return open;
 }
 
-function orderForm(productId, lastOrder, exchange) {
+const saleDraftFields=['customer_id','slip_type','price_basis','sale_channel','discount'];
+const saleDraftMemory=new Map();
+function draftStorageKey(exchange) {
+  return `pharmadesk-sale:${data.pharmacy?.slug}:${data.user.id}:${exchange?.id||'counter'}`;
+}
+function readSaleDraft(key) {
+  try { return saleDraftMemory.get(key)||JSON.parse(sessionStorage.getItem(key)||'null'); }
+  catch { return saleDraftMemory.get(key); }
+}
+function saveSaleDraft(key,draft) {
+  if (draft) saleDraftMemory.set(key,draft);
+  else saleDraftMemory.delete(key);
+  try {
+    if (draft) sessionStorage.setItem(key,JSON.stringify(draft));
+    else sessionStorage.removeItem(key);
+  } catch {}
+}
+
+async function orderForm(productId, lastOrder, exchange) {
+  let pendingSearch='';
+  let pendingShortcut='';
+  if (catalogueCache?.key!==catalogueKey()) {
+    modal(exchange?'New replacement sale':'New sale','Loading the medicine catalogue…',
+      `<div class="sale-search">${productInput(true)}</div>`,()=>{},'Loading…',true);
+    const pending=dialog.querySelector('.product-picker');
+    pending.form.querySelector('[type="submit"]').disabled=true;
+    pending.addEventListener('keydown',event=>{
+      if (['Enter','F4','ArrowDown','ArrowUp'].includes(event.key)) {event.preventDefault();pendingShortcut=event.key;}
+    });
+    if (!await requireCatalogue()||!dialog.open||!pending.isConnected) return;
+    pendingSearch=pending.value;
+  }
+  const draftKey=draftStorageKey(exchange);
+  const draft=lastOrder?null:readSaleDraft(draftKey);
+  const clientKey=draft?.clientKey||crypto.randomUUID();
   const available=data.products.filter(product=>product.available>0);
   const customers=data.contacts.filter(contact=>contact.kind==='customer');
   const bases=data.sale_price_bases||[];
@@ -1281,6 +1453,9 @@ function orderForm(productId, lastOrder, exchange) {
   modal(exchange?'New replacement sale':'New sale','Search by brand, generic name, strength or dosage form, or scan a barcode.',`
     ${lastOrder?`<div class="sale-sent" role="status"><span><strong>${orderNo(lastOrder)}</strong> ${data.orders.find(order=>order.id===lastOrder)?.controlled_review?'sent for pharmacist approval.':'sent to the stockroom.'}</span>
       ${btn('View order',null,action('order',lastOrder),'small')}</div>`:''}
+    <div class="detail-status" id="sale-draft-tools" ${draft?'':'hidden'}>
+      <strong>${draft?'Unfinished sale recovered':'Sale saved in this tab'}</strong>
+      ${btn('Discard draft',null,'id="discard-sale-draft"','small')}</div>
     ${exchange?`<p class="detail-note">Return credit from <strong>${orderNo(exchange.id)}</strong> · ${cash(exchange.refund_due)} available</p>`:''}
     <div class="sale-search">${productInput(true)}
       ${btn('Browse medicines',null,action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}</div>
@@ -1321,8 +1496,8 @@ function orderForm(productId, lastOrder, exchange) {
       });
       const needsApproval=lines.some(line=>cart.get(line.product_id)?.product.controlled);
       const replacement=exchange?{exchange_from:exchange.id,customer_id:exchange.customer_id}:null;
-      submit('orders',{...fields,...replacement,price_basis,lines},needsApproval?'Order sent for pharmacist approval.':'Order sent to the stockroom.',
-        result=>exchange?orderDetails(result.id):orderForm(undefined,result.id));
+      submit('orders',{...fields,...replacement,price_basis,lines,client_key:clientKey},needsApproval?'Order sent for pharmacist approval.':'Order sent to the stockroom.',
+        result=>exchange?orderDetails(result.id):orderForm(undefined,result.id),()=>saveSaleDraft(draftKey,null));
     },'Send to stockroom',true);
   const form=dialog.querySelector('form');
   const search=form.querySelector('.sale-search');
@@ -1331,6 +1506,18 @@ function orderForm(productId, lastOrder, exchange) {
   const slip=form.elements.slip_type;
   const announce=message=>{form.querySelector('#cart-status').textContent=message;};
   const basis=()=>form.elements.price_basis?.value||bases[0]?.key||'sale_1';
+  let restoring=!!draft;
+
+  function rememberDraft() {
+    if (restoring||!form.isConnected) return;
+    const fields=Object.fromEntries(saleDraftFields.filter(key=>form.elements[key]).map(key=>[key,form.elements[key].value]));
+    const items=[...cart.values()].map(({product,row})=>({
+      id:product.id,quantity:row.querySelector('[name="quantity"]').value,
+      schedule:Object.fromEntries([...row.querySelectorAll('.dose-fields input[type="number"]')].map(input=>[input.name,input.value]))
+    }));
+    if (items.length) saveSaleDraft(draftKey,{clientKey,fields,items});
+    else saveSaleDraft(draftKey,null);
+  }
 
   function update() {
     let total=0;
@@ -1351,6 +1538,8 @@ function orderForm(productId, lastOrder, exchange) {
     prescription.hidden=prescription.disabled=!needsApproval;
     form.querySelector('[type="submit"]').textContent=needsApproval?'Send for approval':'Send to stockroom';
     form.querySelector('.sale-empty').hidden=cart.size>0;
+    form.querySelector('#sale-draft-tools').hidden=!cart.size;
+    form.querySelector('.modal-footer [data-action="close"]').textContent=cart.size?'Save & close':'Cancel';
     form.querySelector('#sale-count').textContent=cart.size?fmt.format(cart.size)+' '+(cart.size===1?'medicine':'medicines'):'';
     form.querySelector('#line-total').textContent=cash(total);
     if (exchange) {
@@ -1358,6 +1547,7 @@ function orderForm(productId, lastOrder, exchange) {
       form.querySelector('#exchange-preview').textContent=
         `Return credit ${cash(credit)} · Collect ${cash(total-credit)} · Credit left ${cash(exchange.refund_due-credit)}`;
     }
+    rememberDraft();
   }
 
   function add(input,product,scan) {
@@ -1424,9 +1614,41 @@ function orderForm(productId, lastOrder, exchange) {
   });
   const view=form.querySelector('.sale-sent button');
   form.addEventListener('input',()=>{if (view) view.disabled=true;},{once:true});
-  const initial=available.find(product=>product.id===productId);
-  if (initial) add(picker,initial,false);
-  else { update(); picker.focus(); }
+  form.querySelector('#discard-sale-draft')?.addEventListener('click',()=>{
+    if (!window.confirm('Discard the unfinished sale in this tab?')) return;
+    saveSaleDraft(draftKey,null);
+    orderForm(undefined,undefined,exchange);
+  });
+  if (draft) {
+    for (const [key,value] of Object.entries(draft.fields||{})) {
+      const field=form.elements[key];
+      if (field&&(field.tagName!=='SELECT'||[...field.options].some(option=>option.value===value))) field.value=value;
+    }
+    const missing=[];
+    for (const item of draft.items||[]) {
+      const product=data.products.find(product=>product.id===item.id);
+      if (!product) {missing.push(item.id);continue;}
+      add(picker,product,false);
+      const row=cart.get(product.id).row;
+      row.querySelector('[name="quantity"]').value=item.quantity;
+      for (const input of row.querySelectorAll('.dose-fields input[type="number"]')) input.value=item.schedule?.[input.name]||'';
+      if (!product.available) missing.push(product.name);
+    }
+    if (missing.length) form.querySelector('.form-error').textContent='Review unavailable items from the recovered sale before sending it.';
+    restoring=false;
+    update();
+    picker.focus();
+  } else {
+    const initial=available.find(product=>product.id===productId);
+    if (initial) add(picker,initial,false);
+    else { update(); picker.focus(); }
+  }
+  if (pendingSearch) {
+    picker.value=pendingSearch;
+    picker.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+  if (pendingShortcut) picker.dispatchEvent(new KeyboardEvent('keydown',{key:pendingShortcut,bubbles:true,cancelable:true}));
+  form.dataset.saleDraft=draftKey;
 }
 
 function saleDoseFields() {
@@ -1436,7 +1658,8 @@ function saleDoseFields() {
     <small class="form-help">Enter the prescribed quantities. Use 0 for a skipped time, or leave all three blank.</small></fieldset>`;
 }
 
-function purchaseForm(productId,draft) {
+async function purchaseForm(productId,draft) {
+  if (!await requireCatalogue()) return;
   const suppliers = data.contacts.filter(c=>c.kind==='supplier');
   if (!suppliers.length || !data.products.length) {
     modal('Receive stock','A purchase needs a supplier and a product.',`<div class="heading-actions">${!suppliers.length?btn('Add supplier','plus',action('new-supplier')):''}${!data.products.length?btn('Add product','plus','id="purchase-add-product"'):''}</div>`);
@@ -1653,8 +1876,8 @@ function configureLines(purchase,products,productId,draftLines) {
 }
 
 function orderDetails(id) {
-  const order = data.orders.find(o=>o.id===id);
-  if (!order) return;
+  const order = workspaceRecord('orders',id);
+  if (!order) return fetchWorkspaceRecord('orders',id,orderDetails);
   const showPrices = !isStockroom();
   const headers = showPrices?['Medicine','Quantity','Unit price','Amount']:['Medicine','Quantity'];
   const items = table(headers,order.lines.map(l=>`<tr><td class="primary-cell">${esc(l.name)}
@@ -1726,7 +1949,7 @@ function controlledFields(review={}) {
 }
 
 function reviewControlledOrder(id) {
-  const order=data.orders.find(item=>item.id===id);
+  const order=workspaceRecord('orders',id);
   if (!data.can_approve_controlled||!order||!awaitingApproval(order)) return;
   modal('Review prescription',`Check the prescription against order ${orderNo(id)} before approving.`,`
     <div class="inner-table">${table(['Controlled medicine','Quantity'],order.lines.filter(line=>line.controlled)
@@ -1855,8 +2078,8 @@ async function printDocument(kind, payload, preview=false) {
 }
 
 function printReceipt(id,preview=false) {
-  const order=data.orders.find(item=>item.id===id&&['paid','credit'].includes(item.status));
-  if (!order || (!canPay() && !canCreateSale())) return;
+  const order=workspaceRecord('orders',id);
+  if (!order || !['paid','credit'].includes(order.status) || (!canPay() && !canCreateSale())) return;
   const payments=[];
   if (order.exchange_applied>0) {
     payments.push({label:`Return credit from ${orderNo(order.exchange_from)}`,value:cash(order.exchange_applied)});
@@ -1885,7 +2108,7 @@ function printReceipt(id,preview=false) {
 }
 
 function printPurchase(id,preview=false) {
-  const purchase=data.purchases.find(item=>item.id===id);
+  const purchase=workspaceRecord('purchases',id);
   if (!purchase || !isAdmin()) return;
   const payments=purchase.payments.map(payment=>({label:cash(payment.amount),value:paymentLabel(payment.method,payment.bank)||'Recorded payment'}));
   for (const entry of purchase.activity.filter(item=>item.action==='Recorded supplier payment')) {
@@ -1938,7 +2161,7 @@ async function showInvoiceReturns(kind,id) {
     const back=()=>showInvoiceReturns(kind,id);
     dialog.querySelector('#start-return')?.addEventListener('click',()=>invoiceReturnForm(kind,id,result.invoice,available,back));
     dialog.querySelector('#start-replacement')?.addEventListener('click',()=>{
-      const source=data.orders.find(order=>order.id===id);
+      const source=workspaceRecord('orders',id);
       if (source) orderForm(undefined,undefined,{...source,refund_due:refund});
     });
     dialog.querySelector('#start-refund')?.addEventListener('click',()=>invoiceRefundForm(kind,id,result.invoice,refund,back));
@@ -1994,7 +2217,8 @@ function openSaleReturns() {
       'No open cash returns recorded yet.')}</div>${btn('New open cash return','plus',action('new-open-return'),'primary')}`,null,'',true);
 }
 
-function openSaleReturnForm() {
+async function openSaleReturnForm() {
+  if (!await requireCatalogue()) return;
   const customers=data.contacts.filter(contact=>contact.kind==='customer');
   const products=data.products;
   const request_key=crypto.randomUUID();
@@ -2025,7 +2249,7 @@ function invoiceRefundForm(kind,invoiceId,reference,refund,back) {
 
 function printReturnNote(kind,id,reference,note) {
   const sale=kind==='sale';
-  const document=(sale?data.orders:data.purchases).find(item=>item.id===id);
+  const document=workspaceRecord(sale?'orders':'purchases',id);
   if (!document) return;
   printDocument('invoice',{title:sale?'Sales return note':'Purchase return note',reference:note.reference,
     originalInvoice:reference,date:dateTime(note.created),contactLabel:sale?'Customer':'Supplier',
@@ -2268,8 +2492,8 @@ function adjustmentForm(id) {
 }
 
 function purchaseDetails(id) {
-  const purchase = data.purchases.find(p=>p.id===id);
-  if (!purchase) return;
+  const purchase = workspaceRecord('purchases',id);
+  if (!purchase) return fetchWorkspaceRecord('purchases',id,purchaseDetails);
   const payments = purchase.payments.length?`<div class="inner-table">${table(['Payment date','Method','Amount'],
     purchase.payments.map(payment=>`<tr><td>${dateLabel(payment.created)}</td>
     <td>${esc(paymentLabel(payment.method,payment.bank)||'Recorded payment')}</td><td>${cash(payment.amount)}</td></tr>`).join(''))}</div>`:'';
@@ -2527,8 +2751,9 @@ function keyboardHelp() {
     `<dl class="keyboard-shortcuts">${shortcuts.map(([keys,label])=>`<dt><kbd>${esc(keys)}</kbd></dt><dd>${esc(label)}</dd>`).join('')}</dl>`);
 }
 
-function quickFind() {
+async function quickFind() {
   if (!data || dialog.open) return;
+  if (!await requireCatalogue()) return;
   const access=route=>data.pages.includes(route);
   const shortcuts=[
     ...workspaceShortcuts().map(task=>[task.label,`${task.hint?task.hint+' · ':''}Alt Shift ${task.key}`,task.icon,task.run]),
@@ -2747,7 +2972,8 @@ function pharmacySettings() {
     ${btn('Edit alerts','edit',action('expiry-alert-settings'))}</div></section>
     <section class="panel"><div class="list-toolbar"><div><h2>Pharmacy data backup</h2><p class="form-help">${data.last_backup?
       `Last exported ${dateTime(data.last_backup)}.`:'Export a copy of your pharmacy records as part of closing.'}</p></div>
-    <a class="btn secondary" href="/api/pharmacy-backup" download>Download backup</a></div></section>`;
+    <div class="heading-actions"><a class="btn secondary" href="/api/pharmacy-backup" download>Download backup</a>
+    ${btn('Restore process',null,action('backup-restore-help'))}</div></div></section>`;
 }
 
 function expiryAlertSettings() {
@@ -3034,6 +3260,124 @@ function editPharmacyProfile() {
   });
 }
 
+async function cashClosing() {
+  if (!data.can_close_cash||!has('finance')) return;
+  const stillOpen=dialog.open?dialog.querySelector('form'):null;
+  try {
+    const result=await workspaceGet('cash-closing');
+    if (stillOpen?!stillOpen.isConnected:dialog.open) return;
+    const drawers=result.drawers;
+    const ready=drawers.filter(drawer=>drawer.expected!==null);
+    const request_key=crypto.randomUUID();
+    modal('Cash closing','Count the physical cash in the drawer and record any difference.',`
+      ${ready.length?`<label>Cash drawer<select name="account_id">${ready.map(drawer=>option(drawer.id,drawer.name)).join('')}</select></label>
+      <div class="detail-status" aria-live="polite" id="closing-comparison"></div>
+      ${textField('counted','Counted cash (Rs)','','type="number" min="0" step="0.01" required')}
+      ${textField('note','Note (optional)','','maxlength="250"')}`:'<p class="detail-note">Set an opening balance for an assigned drawer before closing it.</p>'}
+      <div class="inner-table">${table(['Closed','Drawer','Recorded by','Expected','Counted','Difference','Note'],result.history.map(entry=>`<tr>
+        <td>${dateTime(entry.created)}</td><td>${esc(entry.name)}</td><td>${esc(entry.staff_name)}</td>
+        <td>${cash(entry.expected)}</td><td>${cash(entry.counted)}</td><td>${cash(entry.counted-entry.expected)}</td><td>${esc(entry.note||'—')}</td></tr>`).join(''),
+        'No cash shifts have been closed.')}</div>`,ready.length?form=>{
+          const fields=formData(form);
+          const drawer=ready.find(item=>item.id===Number(fields.account_id));
+          submit('cash-closing',{...fields,request_key,expected:drawer.expected,movement_id:drawer.movement_id},'Cash closing recorded.',cashClosing);
+      }:null,'Record cash closing',true);
+    const form=dialog.querySelector('form');
+    const comparison=form.querySelector('#closing-comparison');
+    if (comparison) {
+      function compareCash() {
+        const drawer=ready.find(item=>item.id===Number(form.elements.account_id.value));
+        const counted=form.elements.counted.value;
+        comparison.textContent=`Expected ${cash(drawer.expected)}${counted===''?'':` · Difference ${cash(Math.round(Number(counted)*100)-drawer.expected)}`}`;
+      }
+      form.elements.account_id.addEventListener('change',()=>{
+        form.elements.counted.value='';
+        compareCash();
+      });
+      form.addEventListener('input',compareCash);
+      compareCash();
+    }
+  } catch(error) { toast(error.message); }
+}
+
+async function bulkReceive() {
+  if (!isAdmin()||!has('purchases')) return;
+  const suppliers=data.contacts.filter(contact=>contact.kind==='supplier');
+  if (!suppliers.length) {
+    modal('Bulk receive','Add a supplier before uploading an invoice.',btn('Add supplier','plus',action('new-supplier'),'primary'));
+    return;
+  }
+  let preview=null;
+  modal('Bulk receive','Upload one supplier invoice for medicines already in your catalogue.',`
+    <div class="import-guide"><a class="btn small" href="/pharmadesk-receiving-template.csv" download>Download receiving template</a>
+      <p>Upload a CSV or Excel file with up to 100 batch rows. Enter one row per product and batch. Retain leading zeros in SKUs by formatting them as text in Excel.</p></div>
+    <div class="form-grid"><label>Supplier<select name="supplier_id" aria-label="Supplier" required>${option('','Choose supplier')}${suppliers.map(contact=>option(contact.id,contact.name)).join('')}</select></label>
+      ${textField('invoice','Supplier invoice number','','maxlength="250" required')}</div>
+    <label>Payment status<select name="payment_status">${option('unpaid','Unpaid')}${option('paid','Paid in full')}</select></label>
+    <fieldset id="bulk-payment" hidden disabled>${methodField()}</fieldset>
+    <label>Receiving file<input name="file" type="file" accept=".xlsx,.csv" required></label>
+    <div id="receiving-review" aria-live="polite"></div>`,async form=>{
+    if (requestInProgress) return;
+    if (preview) {
+      submit('bulk-receive',{...preview,mode:'post'},'Purchase posted and stock received.',()=>navigate('purchases'));
+      return;
+    }
+    const file=form.elements.file.files[0];
+    const error=form.querySelector('.form-error');
+    const button=form.querySelector('button[type="submit"]');
+    button.disabled=true;
+    requestInProgress=true;
+    error.textContent='';
+    try {
+      if (!file||file.size>1_500_000||!/\.(csv|xlsx)$/i.test(file.name)) throw new Error('Choose a CSV or Excel file of 1.5 MB or less.');
+      const fields=formData(form);
+      delete fields.file;
+      const payload={...fields,paid:fields.payment_status==='paid'};
+      if (/\.xlsx$/i.test(file.name)) {
+        payload.xlsx=await new Promise((resolve,reject)=>{
+          const reader=new FileReader();
+          reader.onload=()=>resolve(reader.result.split(',')[1]);
+          reader.onerror=()=>reject(new Error('Could not read the Excel file.'));
+          reader.readAsDataURL(file);
+        });
+      } else payload.csv=await file.text();
+      const result=await post('bulk-receive',{...payload,mode:'preview'});
+      if (!form.isConnected||form.elements.file.files[0]!==file||JSON.stringify({...formData(form),file:undefined})!==JSON.stringify(fields)) return;
+      if (result.issues.length) {
+        form.querySelector('#receiving-review').innerHTML=`<div class="import-issues"><strong>Fix these rows before posting.</strong><ul>
+          ${result.issues.map(issue=>`<li>Row ${issue.row} · ${esc(issue.message)}</li>`).join('')}</ul></div>`;
+      } else {
+        preview={...payload,reviewed_rows:result.rows};
+        form.querySelector('#receiving-review').innerHTML=`<p><strong>${result.count} ${result.count===1?'batch row':'batch rows'} · ${cash(result.total)}</strong></p>
+          ${table(['SKU / Product','Batch','Received units','Line total'],result.rows.map(row=>`<tr>
+            <td>${esc(row.sku)} · ${esc(row.name)}</td><td>${esc(row.batch)}</td><td>${row.quantity}</td><td>${cash(row.total)}</td></tr>`).join(''))}`;
+        button.textContent='Post purchase';
+      }
+    } catch(problem) { error.textContent=problem.message; }
+    finally { requestInProgress=false;button.disabled=false; }
+  },'Review receipt',true);
+  const form=dialog.querySelector('form');
+  const payment=form.querySelector('#bulk-payment');
+  form.addEventListener('change',()=>{
+    payment.hidden=payment.disabled=form.elements.payment_status.value!=='paid';
+    preview=null;
+    form.querySelector('#receiving-review').replaceChildren();
+    form.querySelector('button[type="submit"]').textContent='Review receipt';
+  });
+  form.addEventListener('input',()=>{
+    preview=null;
+    form.querySelector('#receiving-review').replaceChildren();
+    form.querySelector('button[type="submit"]').textContent='Review receipt';
+  });
+}
+
+function backupRestoreHelp() {
+  modal('Backup restore process','Recovery is performed by the database operator into a new schema.',`
+    <ol><li>Download the latest backup and identify an active administrator username from the pharmacy.</li>
+      <li>Have the database operator run the repository’s restore command in an isolated recovery database. They set a new administrator password.</li>
+      <li>Review the recovered stock, invoices and balances before switching the pharmacy to the recovery database.</li></ol>`);
+}
+
 function controlledRegister() {
   if (!isAdmin()) return;
   modal('Controlled medicine register','Compare recorded balances with the physical count by batch.',`
@@ -3073,6 +3417,7 @@ function controlledRegister() {
 }
 
 const actions = {
+  'cash-closing':cashClosing,'bulk-receive':bulkReceive,'backup-restore-help':backupRestoreHelp,
   'controlled-approval':reviewControlledOrder,'controlled-register':controlledRegister,'refresh-order-details':async id=>{
     const trigger=dialog.querySelector('[data-action="refresh-order-details"]');
     try {
@@ -3126,6 +3471,7 @@ const actions = {
   'credit-order':id=>modal('Complete sale on account','This releases the medicines and adds the amount to the customer’s balance.',
     '',()=>submit('order-status',{id,action:'credit'},'Sale added to the customer ledger.',()=>{salesTab='credit';navigate('sales');orderDetails(id);}),
     'Confirm on-account sale'),
+  'older-history':()=>refreshHistory(1),'newer-history':()=>refreshHistory(-1),
   'close':()=>dialog.close(),'menu':()=>{
     const open=document.body.classList.toggle('nav-open');
     document.querySelector('.mobile-menu').setAttribute('aria-expanded',String(open));

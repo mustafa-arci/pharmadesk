@@ -89,3 +89,32 @@ def transfer(db, source, destination, amount, description, stamp):
     db.executemany("INSERT INTO cash_movements(account_id,transfer_id,amount) VALUES (?,?,?)",
                    ((source,identifier,-amount),(destination,identifier,amount)))
     return identifier
+
+
+def initialize_closings(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS cash_closings(
+        id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES cash_accounts(id),
+        staff_id INTEGER NOT NULL REFERENCES staff_users(id), staff_name TEXT NOT NULL,
+        expected INTEGER NOT NULL, counted INTEGER NOT NULL CHECK(counted>=0),
+        movement_id INTEGER NOT NULL, note TEXT NOT NULL, created TEXT NOT NULL,
+        request_key TEXT NOT NULL UNIQUE)""")
+    db.execute("CREATE INDEX IF NOT EXISTS cash_closings_account ON cash_closings(account_id,id DESC)")
+
+
+def closing_drawers(db, user, routes):
+    drawers = [dict(row) for row in db.execute("""SELECT a.id,a.name,
+        a.opening_balance+COALESCE(SUM(m.amount),0) expected,COALESCE(MAX(m.id),0) movement_id
+        FROM cash_accounts a LEFT JOIN cash_movements m ON m.account_id=a.id
+        WHERE a.kind='cash' GROUP BY a.id ORDER BY a.id""")]
+    if user["role"]=="admin":
+        return drawers
+    if user["role"]!="cashier" or not drawers:
+        return []
+    allowed={routes.get(key,drawers[0]["id"]) for key in ("cash_sale","point_of_sale")}
+    return [drawer for drawer in drawers if drawer["id"] in allowed]
+
+
+def closing_history(db, drawers):
+    return [dict(row) for row in db.execute("""SELECT c.*,a.name FROM cash_closings c
+        JOIN cash_accounts a ON a.id=c.account_id WHERE c.account_id=ANY(?) ORDER BY c.id DESC LIMIT 50""",
+        ([drawer["id"] for drawer in drawers],))]

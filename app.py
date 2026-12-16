@@ -39,7 +39,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_10"
+SCHEMA_VERSION = "postgres_schema_11"
 PRODUCT_MEDICINE_FIELDS = ("generic_name","strength","dosage_form","shelf_location")
 
 
@@ -72,23 +72,31 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_10'").fetchone():
+        initialize_workspace_updates(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+        return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_9'").fetchone():
         branding.migrate_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_8'").fetchone():
         migrate_exchange_and_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_7'").fetchone():
         controlled.migrate(db)
         migrate_exchange_and_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_6'").fetchone():
         migrate_medicine_details(db)
         controlled.migrate(db)
         migrate_exchange_and_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_5'").fetchone():
@@ -96,6 +104,7 @@ def build_schema(db):
         migrate_medicine_details(db)
         controlled.migrate(db)
         migrate_exchange_and_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_4'").fetchone():
@@ -104,6 +113,7 @@ def build_schema(db):
         migrate_medicine_details(db)
         controlled.migrate(db)
         migrate_exchange_and_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_3'").fetchone():
@@ -113,6 +123,7 @@ def build_schema(db):
         migrate_medicine_details(db)
         controlled.migrate(db)
         migrate_exchange_and_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
@@ -124,6 +135,7 @@ def build_schema(db):
         migrate_medicine_details(db)
         controlled.migrate(db)
         migrate_exchange_and_print_defaults(db)
+        initialize_workspace_updates(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -206,8 +218,26 @@ def build_schema(db):
             category = inventory_category(db,product["category"])
             db.execute("UPDATE products SET category=? WHERE id=?",(category["name"],product["id"]))
         db.execute("INSERT INTO settings VALUES ('inventory_categories')")
+    initialize_workspace_updates(db)
     database.reset_identity_sequences(db)
     db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+
+
+def initialize_workspace_updates(db):
+    treasury.initialize_closings(db)
+    db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_key TEXT")
+    db.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_staff_id INTEGER REFERENCES staff_users(id)")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS orders_client_key ON orders(client_staff_id,client_key) WHERE client_key IS NOT NULL")
+    db.execute("CREATE TABLE IF NOT EXISTS workspace_revision(id INTEGER NOT NULL PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO workspace_revision VALUES (1,0)")
+
+
+def workspace_revision(db):
+    return db.execute("SELECT revision FROM workspace_revision WHERE id=1").fetchone()[0]
+
+
+def mark_catalog_changed(db):
+    db.execute("UPDATE workspace_revision SET revision=revision+1 WHERE id=1")
 
 
 def migrate_exchange_and_print_defaults(db):
@@ -339,7 +369,7 @@ def seed(db):
                ("expense","Utilities","Electricity payment",325000,stamp))
 
 
-def inventory_products(db):
+def inventory_products(db, after=None):
     products = records(db, """
         SELECT p.*, COALESCE(b.stock,0) stock, COALESCE(b.sellable,0) sellable, b.expiry,
                COALESCE(r.reserved,0) reserved
@@ -349,14 +379,20 @@ def inventory_products(db):
         ) b ON p.id=b.product_id LEFT JOIN (
             SELECT b.product_id,SUM(a.quantity) reserved FROM order_batches a JOIN orders o ON a.order_id=o.id
             JOIN batches b ON b.id=a.batch_id WHERE o.status IN ('picking','ready') AND b.expiry>=? GROUP BY b.product_id
-        ) r ON p.id=r.product_id ORDER BY p.name""", (today(),today()))
+        ) r ON p.id=r.product_id
+        """ + (" WHERE p.id>? ORDER BY p.id LIMIT 601" if after is not None else " ORDER BY p.name"),
+        (today(),today(),after) if after is not None else (today(),today()))
     for product in products:
         product["available"] = max(0, product["sellable"] - product["reserved"])
     return products
 
 
-def state(db):
-    products = inventory_products(db)
+WORKSPACE_PAGE = 30
+CATALOG_PAGE = 600
+
+
+def state(db, order_ids=None, purchase_ids=None, *, catalog=True, ledger_ids=None):
+    products = inventory_products(db) if catalog else []
     orders = records(db, """SELECT o.*, COALESCE(c.name,'Walk-in customer') customer,
                         CASE WHEN b.kind='bank' THEN b.name END bank,
                         CASE WHEN b.kind='cash' THEN b.name END cash_drawer,i.entered_by,
@@ -368,44 +404,52 @@ def state(db):
                         LEFT JOIN cash_accounts b ON b.id=o.cash_account_id
                         LEFT JOIN invoice_origins i ON i.kind='sale' AND i.invoice_id=o.id
                         LEFT JOIN sale_exchanges e ON e.target_order_id=o.id
-                        ORDER BY o.id DESC""")
+                        """ + (" WHERE o.id=ANY(?)" if order_ids is not None else "") + " ORDER BY o.id DESC",
+                     () if order_ids is None else (order_ids,))
     lines = defaultdict(list)
     for row in records(db, """SELECT l.*,p.name,p.unit,p.shelf_location,p.generic_name,p.strength,p.dosage_form FROM order_lines l JOIN products p ON p.id=l.product_id
-                          ORDER BY p.name"""):
+                          """ + (" WHERE l.order_id=ANY(?)" if order_ids is not None else "") + " ORDER BY p.name",
+                       () if order_ids is None else (order_ids,)):
         if row["directions"] is not None:
             row["directions"] = json.loads(row["directions"])
         lines[row["order_id"]].append(row)
     allocations = defaultdict(list)
     for row in records(db, """SELECT a.order_id,a.quantity,b.product_id,b.lot,b.expiry FROM order_batches a
-                          JOIN batches b ON b.id=a.batch_id ORDER BY b.expiry,b.id"""):
+                          JOIN batches b ON b.id=a.batch_id""" +
+                       (" WHERE a.order_id=ANY(?)" if order_ids is not None else "") + " ORDER BY b.expiry,b.id",
+                       () if order_ids is None else (order_ids,)):
         allocations[row["order_id"]].append(row)
     by_id={order["id"]:order for order in orders}
     for order in orders:
         order["lines"] = lines[order["id"]]
         order["batches"] = allocations[order["id"]]
+        order.pop("client_key",None)
+        order.pop("client_staff_id",None)
         settled=order.pop("exchange_settled")
         if not order["exchange_from"]:
             del order["exchange_from"],order["exchange_applied"]
         elif not settled:
-            order["exchange_available"] = by_id[order["exchange_from"]]["refund_due"]
+            source=by_id.get(order["exchange_from"])
+            order["exchange_available"] = source["refund_due"] if source else max(
+                0,-returns.invoice_balance(db,"sale",order["exchange_from"])["balance"])
     purchases = records(db, """SELECT pu.*, c.name supplier,v.paid amount_paid,i.entered_by,
                          GREATEST(v.balance,0) due,GREATEST(-v.balance,0) refund_due,v.returned,v.net net_total FROM purchases pu
                          JOIN contacts c ON pu.supplier_id=c.id JOIN invoice_balances v ON v.kind='purchase' AND v.document_id=pu.id
                          LEFT JOIN invoice_origins i ON i.kind='purchase' AND i.invoice_id=pu.id
-                         ORDER BY pu.id DESC""")
+                         """ + (" WHERE pu.id=ANY(?)" if purchase_ids is not None else "") + " ORDER BY pu.id DESC",
+                        () if purchase_ids is None else (purchase_ids,))
     received = defaultdict(list)
     for row in records(db, """SELECT l.*, p.name, b.lot, b.expiry FROM purchase_lines l
-                          JOIN batches b ON b.id=l.batch_id JOIN products p ON p.id=b.product_id"""):
+                          JOIN batches b ON b.id=l.batch_id JOIN products p ON p.id=b.product_id""" +
+                       (" WHERE l.purchase_id=ANY(?)" if purchase_ids is not None else ""),
+                       () if purchase_ids is None else (purchase_ids,)):
         row["purchase_terms"] = json.loads(row["purchase_terms"]) if row["purchase_terms"] else None
         received[row["purchase_id"]].append(row)
     for purchase in purchases:
         purchase["lines"] = received[purchase["id"]]
     return dict(today=today(), products=products, orders=orders, purchases=purchases,
                 contacts=records(db,"SELECT * FROM contacts ORDER BY name"),
-                batches=records(db,"""SELECT b.*, COALESCE(r.quantity,0) reserved FROM batches b
-                    LEFT JOIN (SELECT a.batch_id,SUM(a.quantity) quantity FROM order_batches a
-                               JOIN orders o ON o.id=a.order_id WHERE o.status IN ('picking','ready')
-                               GROUP BY a.batch_id) r ON r.batch_id=b.id ORDER BY b.expiry,b.id"""),
+                batches=workspace_batches(db) if catalog else [],
                 ledger=records(db,"""SELECT l.*, a.name account,
                                   CASE WHEN b.kind='bank' THEN b.name END bank,
                                   CASE WHEN b.kind='cash' THEN b.name END cash_drawer,i.entered_by
@@ -417,12 +461,111 @@ def state(db):
                                   ON i.kind=CASE WHEN l.source IN ('sale','customer_payment','sales_return_refund') THEN 'sale'
                                                  WHEN l.source IN ('purchase','supplier_payment','purchase_return_refund') THEN 'purchase' END
                                   AND i.invoice_id=COALESCE(s.order_id,s.purchase_id,r.order_id,r.purchase_id,l.reference)
-                                  ORDER BY l.created DESC,l.id DESC"""))
+                                  """ + (" WHERE l.id=ANY(?)" if ledger_ids is not None else "") + " ORDER BY l.created DESC,l.id DESC",
+                               () if ledger_ids is None else (ledger_ids,)))
 
 
-def staff_state(db, user, modules):
+def workspace_batches(db,after=None):
+    return records(db,"""SELECT b.*, COALESCE(r.quantity,0) reserved FROM batches b
+        LEFT JOIN (SELECT a.batch_id,SUM(a.quantity) quantity FROM order_batches a
+                   JOIN orders o ON o.id=a.order_id WHERE o.status IN ('picking','ready')
+                   GROUP BY a.batch_id) r ON r.batch_id=b.id
+        """ + (" WHERE b.id>? ORDER BY b.id LIMIT 601" if after is not None else " ORDER BY b.expiry,b.id"),
+        () if after is None else (after,))
+
+
+def workspace_price_bases(db,user):
+    group=accounts.staff_group(db,user["id"],user["role"])
+    if user["role"]=="admin" or (user["role"]=="sales" and (not group or "orders" in group["rights"])):
+        return pricing.allowed_bases(user["role"],group)
+    return []
+
+
+def workspace_catalog(db,user,kind,after):
+    role=user["role"]
+    if kind not in ("products","batches") or role=="cashier" or (kind=="batches" and role=="sales"):
+        raise accounts.AccountError("This catalogue is unavailable for your role.",403)
+    rows=inventory_products(db,after) if kind=="products" else workspace_batches(db,after)
+    next_id=rows[CATALOG_PAGE-1]["id"] if len(rows)>CATALOG_PAGE else None
+    rows=rows[:CATALOG_PAGE]
+    if kind=="products":
+        bases=workspace_price_bases(db,user)
+        costs=pricing.stock_costs(db,today(),bases) if pricing.COST_BASES.intersection(bases) else {}
+        for row in rows:
+            if bases:
+                row["sale_prices"]=pricing.product_prices(row,bases,costs)
+            if role!="admin":
+                row.pop("price_2",None)
+                row.pop("price_3",None)
+            if role=="stockroom":
+                row.pop("price",None)
+    elif role=="stockroom":
+        for row in rows:
+            row.pop("cost",None)
+    return {"rows":rows,"next":next_id}
+
+
+def workspace_ids(db,user,kind,before=10_000_001,query="",status=""):
+    role=user["role"]
+    if kind=="orders":
+        allowed=list(accounts.VISIBLE_ORDER_STATUSES[role]) if role!="admin" else ["picking","ready","paid","credit","cancelled"]
+        allowed=[value for value in allowed if not status or status==value or
+                 (status=="active" and value in ("picking","ready")) or
+                 (status=="completed" and value in ("paid","credit"))]
+        return [row[0] for row in db.execute("""SELECT o.id FROM orders o LEFT JOIN contacts c ON c.id=o.customer_id
+            LEFT JOIN invoice_origins i ON i.kind='sale' AND i.invoice_id=o.id
+            WHERE o.id<? AND o.status=ANY(?) AND (?='' OR strpos(lower(concat('SO-',lpad(o.id::text,GREATEST(4,length(o.id::text)),'0'),
+                     ' ',COALESCE(c.name,'Walk-in customer'),' ',i.entered_by)),?)>0 OR EXISTS (
+                SELECT 1 FROM order_lines l JOIN products p ON p.id=l.product_id
+                WHERE l.order_id=o.id AND strpos(lower(p.name),?)>0))
+            ORDER BY o.id DESC LIMIT ?""",(before,allowed,query,query,query,WORKSPACE_PAGE+1))]
+    if role!="admin":
+        raise accounts.AccountError("This history is available to administrators.",403)
+    if kind=="purchases":
+        return [row[0] for row in db.execute("""SELECT p.id FROM purchases p JOIN contacts c ON c.id=p.supplier_id
+            LEFT JOIN invoice_origins i ON i.kind='purchase' AND i.invoice_id=p.id
+            WHERE p.id<? AND strpos(lower(concat(p.invoice,' ',c.name,' ',i.entered_by)),?)>0
+            ORDER BY p.id DESC LIMIT ?""",(before,query,WORKSPACE_PAGE+1))]
+    if kind=="ledger":
+        return [row[0] for row in db.execute("""SELECT l.id FROM ledger l JOIN finance_accounts a ON a.id=l.account_id
+             WHERE l.id<? AND (?='' OR l.kind=?) AND strpos(lower(concat(l.description,' ',a.name,' ',l.kind)),?)>0
+             ORDER BY l.id DESC LIMIT ?""",(before,status,status,query,WORKSPACE_PAGE+1))]
+    raise ValueError("Choose a workspace list.")
+
+
+def staff_state(db, user, modules, *, compact=False, detail=None):
     role = user["role"]
-    result = state(db)
+    if compact or detail:
+        if detail:
+            kind,ids=detail
+            result=state(db,ids if kind=="orders" else [],ids if kind=="purchases" else [],catalog=False,
+                         ledger_ids=ids if kind=="ledger" else [])
+        else:
+            states=["picking","ready"] if role!="cashier" else ["ready"]
+            # The live queues and a small recent history are sufficient for the dashboards.
+            active=[row[0] for row in db.execute("SELECT id FROM orders WHERE status=ANY(?) ORDER BY id DESC LIMIT 40",(states,))]
+            recent=workspace_ids(db,user,"orders")[:WORKSPACE_PAGE]
+            buying=workspace_ids(db,user,"purchases")[:12] if role=="admin" else []
+            cash_log=workspace_ids(db,user,"ledger")[:WORKSPACE_PAGE] if role=="admin" else []
+            result=state(db,list(set(active+recent)),buying,catalog=False,ledger_ids=cash_log)
+            result["catalog_revision"]=workspace_revision(db)
+            counts=db.execute("""SELECT COUNT(*) FILTER(WHERE status='picking') picking,
+                COUNT(*) FILTER(WHERE status='ready') ready,
+                COUNT(*) FILTER(WHERE paid_at>=?) paid_today,
+                COUNT(*) FILTER(WHERE completed_at>=?) completed_today FROM orders""",(today(),today())).fetchone()
+            result["queue_counts"]=dict(counts)
+            if role=="cashier":
+                result["queue_counts"].pop("picking")
+                result["queue_counts"].pop("completed_today")
+            if role=="stockroom":
+                result["queue_counts"].pop("paid_today")
+                result["queue_counts"].pop("completed_today")
+            result["collections"]=dict(db.execute("""SELECT left(created,10),SUM(amount) FROM ledger
+                WHERE created>=? AND source IN ('sale','customer_payment','sales_return_refund','open_sale_return')
+                GROUP BY left(created,10)""",((date.fromisoformat(today())-timedelta(days=30)).isoformat(),)).fetchall()) if role=="admin" else {}
+            result["finance_today"]={row[0]:row[1] for row in db.execute("SELECT kind,SUM(amount) FROM ledger WHERE created>=? GROUP BY kind",(today(),))} if role=="admin" else {}
+    else:
+        result = state(db)
     result["user"] = user
     result["roles"] = accounts.ROLES
     result["print_defaults"] = branding.print_defaults(db)
@@ -431,7 +574,7 @@ def staff_state(db, user, modules):
     group = accounts.staff_group(db,user["id"],role)
     bases = pricing.allowed_bases(role,group) if role == "admin" or (role == "sales" and (not group or "orders" in group["rights"])) else []
     result["sale_price_bases"] = [{"key":basis,"label":pricing.PRICE_LABELS[basis]} for basis in bases]
-    if bases:
+    if bases and result["products"]:
         costs = pricing.stock_costs(db,result["today"],bases) if pricing.COST_BASES.intersection(bases) else {}
         for product in result["products"]:
             product["sale_prices"] = pricing.product_prices(product,bases,costs)
@@ -443,6 +586,7 @@ def staff_state(db, user, modules):
     result["expiry_alert_days"] = expiry_preference[0] if expiry_preference else 60
     result["pages"] = accounts.PAGES[role]
     result["pharmacy_name"] = db.execute("SELECT name FROM pharmacy_profile WHERE id=1").fetchone()["name"]
+    result["can_close_cash"] = role=="admin" or (role=="cashier" and "paid" in result["staff_rights"])
     result["banks"] = treasury.choices(db) if role in ("admin","cashier") else []
     result["inventory_categories"] = records(db,"SELECT id,name FROM inventory_categories ORDER BY name_key") if role in ("admin","stockroom") else []
     if role == "admin":
@@ -466,12 +610,12 @@ def staff_state(db, user, modules):
         result["cash_accounts"] = treasury.balances(db)
         purchase_activity = defaultdict(list)
         for entry in records(db,"""SELECT entity_id,action,staff_name,created,details FROM activity_log
-                                  WHERE entity='purchase' ORDER BY id"""):
+                                  WHERE entity='purchase' AND entity_id=ANY(?) ORDER BY id""",([p["id"] for p in result["purchases"]],)):
             purchase_activity[entry["entity_id"]].append(entry)
         payment_rows = defaultdict(list)
         for item in records(db,"""SELECT s.*,b.name bank FROM settlements s
                                 LEFT JOIN cash_accounts b ON b.id=s.cash_account_id AND b.kind='bank'
-                                WHERE s.purchase_id IS NOT NULL ORDER BY s.id"""):
+                                WHERE s.purchase_id=ANY(?) ORDER BY s.id""",([p["id"] for p in result["purchases"]],)):
             payment_rows[item["purchase_id"]].append(item)
         for purchase in result["purchases"]:
             purchase["activity"] = purchase_activity[purchase["id"]]
@@ -510,10 +654,11 @@ def staff_state(db, user, modules):
         ] if role == "stockroom" else []
     controlled.order_statuses(db,result["orders"],role=="admin" or result["can_approve_controlled"])
     activity = defaultdict(list)
-    for entry in records(db, """SELECT order_id,status,created,staff_name name FROM order_activity ORDER BY created,seq"""):
+    for entry in records(db, """SELECT order_id,status,created,staff_name name FROM order_activity WHERE order_id=ANY(?) ORDER BY created,seq""",([o["id"] for o in result["orders"]],)):
         activity[entry["order_id"]].append(entry)
     for entry in records(db, """SELECT entity_id,created,staff_name name,details,'receipt' status
-                              FROM activity_log WHERE entity='sale' AND action='Received customer payment' ORDER BY id"""):
+                              FROM activity_log WHERE entity='sale' AND action='Received customer payment' AND entity_id=ANY(?) ORDER BY id""",
+                         ([o["id"] for o in result["orders"]],)):
         activity[entry["entity_id"]].append(entry)
     for order in result["orders"]:
         order["activity"] = sorted(activity[order["id"]],key=lambda entry:entry["created"])
@@ -691,6 +836,9 @@ def create_order(db, data):
     order_id = db.execute("""INSERT INTO orders(customer_id,status,created,total,notes,discount_rate,sale_price_basis,sale_channel,slip_type)
                           VALUES (?,?,?,?,?,?,?,?,?)""",
                           (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0),basis,channel,slip_type)).lastrowid
+    if data.get("_client_staff_id"):
+        db.execute("UPDATE orders SET client_key=?,client_staff_id=? WHERE id=?",
+                   (data["client_key"].strip(),data["_client_staff_id"],order_id))
     db.executemany("INSERT INTO order_lines(order_id,product_id,quantity,price,directions,controlled) VALUES (?,?,?,?,?,?)",
                    [(order_id,*line) for line in entries])
     if exchange_from:
@@ -822,6 +970,85 @@ def purchase_details(db, data):
         lines.append(dict(product_id=product["id"],lot=lot,expiry=expiry,quantity=received,
                           cost=(total+received//2)//received,total=total,terms=terms))
     return supplier,invoice,lines
+
+
+BULK_RECEIVING_HEADER = ("sku","batch","expiry","quantity","cost","purchase_unit","bonus","discount_kind","discount","gst","advance_tax")
+
+
+def prepare_bulk_receiving(db,data):
+    source=data.get("csv")
+    workbook=data.get("xlsx")
+    if workbook:
+        iterator=product_spreadsheet.read_rows(workbook,100)
+    elif isinstance(source,str) and source.strip():
+        reader=csv.reader(io.StringIO(source.removeprefix("\ufeff"),newline=""),strict=True)
+        iterator=((reader.line_num,row) for row in reader)
+    else:
+        raise ValueError("Choose an Excel or CSV receiving file.")
+    try:
+        headers=[str(field).strip().lower() for field in next(iterator,(0,[]))[1]]
+        if len(headers)!=len(set(headers)) or set(BULK_RECEIVING_HEADER[:5])-set(headers) or set(headers)-set(BULK_RECEIVING_HEADER):
+            raise ValueError("Use the receiving template columns. SKU, batch, expiry, quantity and cost are required.")
+        prepared=[]
+        expected={}
+        issues=[]
+        for row_number,row in iterator:
+            if not any(str(value).strip() for value in row):
+                continue
+            if len(prepared)+len(issues)>=100:
+                raise ValueError("Upload up to 100 batch rows per supplier invoice.")
+            try:
+                if len(row)>len(headers):
+                    raise ValueError("This row has more values than the header.")
+                fields={key:str(value).strip() for key,value in zip(headers,row)}
+                sku=clean(fields,"sku")
+                item=db.execute("SELECT id,name FROM products WHERE sku=?",(sku,)).fetchone()
+                if not item:
+                    raise ValueError(f"SKU {sku} does not match an existing product.")
+                batch=clean({"batch":fields.get("batch","")},"batch")
+                line={key:value for key,value in fields.items() if value and key not in ("sku","batch")}
+                line.update(product_id=item["id"],lot=batch)
+                _,_,details=purchase_details(db,{**data,"lines":[line]})
+                existing=db.execute("SELECT expiry FROM batches WHERE product_id=? AND lot=?",(item["id"],batch)).fetchone()
+                batch_key=(item["id"],batch.casefold())
+                previous=expected.get(batch_key)
+                if (existing and existing["expiry"]!=details[0]["expiry"]) or (previous and previous!=details[0]["expiry"]):
+                    raise ValueError(f"Batch {batch} already has a different expiry date.")
+                expected[batch_key]=details[0]["expiry"]
+                prepared.append((line,dict(sku=sku,name=item["name"],batch=batch,quantity=details[0]["quantity"],total=details[0]["total"])))
+            except ValueError as error:
+                issues.append({"row":row_number,"message":str(error)})
+    except csv.Error as error:
+        raise ValueError("This CSV could not be read.") from error
+    if not prepared and not issues:
+        raise ValueError("Add at least one batch to the receiving file.")
+    return prepared,issues
+
+
+def bulk_receive(db,user,data):
+    mode=data.get("mode")
+    if mode not in ("preview","post"):
+        raise ValueError("Choose preview or post.")
+    supplier=contact_id(db,data.get("supplier_id"),"supplier")
+    invoice=clean(data,"invoice")
+    if db.execute("SELECT 1 FROM purchases WHERE supplier_id=? AND invoice=?",(supplier,invoice)).fetchone():
+        raise accounts.AccountError("This supplier invoice has already been posted.",409)
+    prepared,issues=prepare_bulk_receiving(db,data)
+    # Check settlement details before showing a successful preview.
+    if data.get("paid") is True:
+        method=data.get("method")
+        if method not in finance.PAYMENT_METHODS:
+            raise ValueError("Choose a payment method.")
+        cash_destination(db,data,method,"payment_transaction")
+    result={"count":len(prepared),"issues":issues,"rows":[row for _,row in prepared],"total":sum(row["total"] for _,row in prepared)}
+    if mode=="post" and not issues:
+        if data.get("reviewed_rows")!=result["rows"]:
+            raise accounts.AccountError("The receipt changed since review. Review the file again before posting.",409)
+        identifier=receive_purchase(db,{**data,"lines":[line for line,_ in prepared]})
+        audit_change(db,user,"/api/purchases",identifier,data)
+        mark_catalog_changed(db)
+        result["id"]=identifier
+    return result
 
 
 def current_purchase_draft(db, data):
@@ -1371,6 +1598,34 @@ def pharmacy_export(db, slug):
     return gzip.compress(json.dumps(archive,ensure_ascii=False,separators=(",",":")).encode())
 
 
+def cash_closing_drawers(db,user,group):
+    if user["role"]=="cashier" and group and "paid" not in group["rights"]:
+        raise accounts.AccountError("Your staff group cannot close a cash drawer.",403)
+    return treasury.closing_drawers(db,user,group["cash_routes"] if group else {})
+
+
+def close_cash_drawer(db,data):
+    user=data["_actor"]
+    account_id=integer(data.get("account_id"))
+    key=clean(data,"request_key")
+    existing=db.execute("SELECT id,staff_id,account_id FROM cash_closings WHERE request_key=?",(key,)).fetchone()
+    if existing:
+        if existing["staff_id"]!=user["id"] or existing["account_id"]!=account_id:
+            raise accounts.AccountError("This cash close request is already in use.",409)
+        raise accounts.AccountError("This cash shift was already recorded.",409)
+    drawer=next((row for row in cash_closing_drawers(db,user,data["_group"]) if row["id"]==account_id),None)
+    if drawer is None:
+        raise accounts.AccountError("Choose a cash drawer assigned to you.",403)
+    if drawer["expected"] is None:
+        raise ValueError("Set the drawer opening balance before closing a shift.")
+    if str(drawer["expected"])!=str(data.get("expected")) or str(drawer["movement_id"])!=str(data.get("movement_id")):
+        raise accounts.AccountError("The cash drawer changed. Reopen Cash closing to review the new amount.",409)
+    counted=money(data.get("counted"))
+    return db.execute("""INSERT INTO cash_closings(account_id,staff_id,staff_name,expected,counted,movement_id,note,created,request_key)
+        VALUES (?,?,?,?,?,?,?,?,?)""",(account_id,user["id"],user["name"],drawer["expected"],counted,drawer["movement_id"],
+        clean(data,"note",False),now(),key)).lastrowid
+
+
 def add_finance_account(db, data):
     kind = data.get("kind")
     if kind not in finance.HEADS:
@@ -1429,6 +1684,9 @@ def payment_detail(db, method, account_id=None):
 
 def audit_change(db, user, path, identifier, data):
     stamp = now()
+    if path == "/api/cash-closing":
+        audit.log(db,user,stamp,"Closed cash shift","cash closing",identifier,f"CC-{identifier:04d}")
+        return
     if path == "/api/controlled-approval":
         audit.log(db,user,stamp,"Approved controlled-medicine sale","sale",identifier,audit.order_reference(identifier))
         return
@@ -1544,7 +1802,7 @@ def audit_change(db, user, path, identifier, data):
     audit.log(db,user,stamp,action,entity,identifier,reference,detail)
 
 
-ACTIONS = {"/api/controlled-approval":approve_controlled_order,"/api/orders":create_order,"/api/order-status":change_order,"/api/purchases":receive_purchase,
+ACTIONS = {"/api/cash-closing":close_cash_drawer,"/api/controlled-approval":approve_controlled_order,"/api/orders":create_order,"/api/order-status":change_order,"/api/purchases":receive_purchase,
            "/api/purchase-drafts":save_purchase_draft,
            "/api/inventory-preferences":save_inventory_preferences,
            "/api/staff-groups":save_staff_group,
@@ -1561,7 +1819,7 @@ ACCOUNT_ROUTES = {"/api/setup","/api/login","/api/logout","/api/password","/api/
 # Which plan modules each page, write action and report needs (see saas.MODULES).
 PAGE_MODULES = {"purchases":{"purchases"},"suppliers":{"purchases"},"finance":{"finance"},
                 "reports":{"reports","profit_loss"},"activity":{"activity"}}  # any one of these
-POST_MODULES = {"/api/purchases":"purchases","/api/purchase-payment":"purchases","/api/ledger":"finance",
+POST_MODULES = {"/api/bulk-receive":"purchases","/api/cash-closing":"finance","/api/purchases":"purchases","/api/purchase-payment":"purchases","/api/ledger":"finance",
                 "/api/purchase-drafts":"purchases",
                 "/api/open-sale-returns":"returns",
                 "/api/voucher-templates":"finance","/api/vouchers":"finance",
@@ -1633,6 +1891,8 @@ PRODUCT_IMPORT_ROUTE = "/api/product-import"
 def can_update(db, path, data, role):
     if role == "admin":
         return True
+    if path == "/api/cash-closing":
+        return role=="cashier"
     if path in ("/api/orders","/api/controlled-approval"):
         return role == "sales"
     if path == "/api/vouchers":
@@ -1841,7 +2101,8 @@ class Handler(BaseHTTPRequestHandler):
             self.platform_get(path,url.query)
             return
         if path in ("/api/session","/api/state","/api/contact-ledger","/api/activity","/api/reports","/api/reports/pdf",
-                    "/api/pharmacy-profile","/api/invoice-returns","/api/pharmacy-backup","/api/controlled-register"):
+                    "/api/pharmacy-profile","/api/invoice-returns","/api/pharmacy-backup","/api/controlled-register",
+                    "/api/workspace-list","/api/workspace-catalog","/api/cash-closing"):
             with database.connect(saas.PLATFORM) as db:
                 db.execute("BEGIN")
                 tenant = self.open_tenant(db,self.pharmacy_slug())
@@ -1862,7 +2123,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif subscription["state"] == "suspended":
                     self.json({"error":suspended_message(tenant),"subscription":subscription},403)
                 elif path == "/api/state":
-                    result = staff_state(db,user,tenant["modules"])
+                    compact=parse_qs(url.query).get("workspace")==["1"]
+                    result = staff_state(db,user,tenant["modules"],compact=compact)
                     result["pages"] = allowed_pages(tenant,result["pages"])
                     result["modules"] = sorted(tenant["modules"])
                     self.json(dict(result,subscription=subscription,pharmacy=pharmacy))
@@ -1870,6 +2132,37 @@ class Handler(BaseHTTPRequestHandler):
                     self.json({"error":str(missing)},403)
                 elif path == "/api/pharmacy-profile":
                     self.json(branding.get(db))
+                elif path in ("/api/workspace-list","/api/workspace-catalog","/api/cash-closing"):
+                    params={key:values[0] for key,values in parse_qs(url.query).items()}
+                    try:
+                        if path=="/api/workspace-catalog":
+                            self.json(workspace_catalog(db,user,params.get("kind"),integer(params.get("after","0"),0)))
+                        elif path=="/api/cash-closing":
+                            require_modules(tenant,("finance",))
+                            group=accounts.staff_group(db,user["id"],user["role"])
+                            drawers=cash_closing_drawers(db,user,group)
+                            if not drawers and user["role"] not in ("cashier","admin"):
+                                raise accounts.AccountError("This page is unavailable for your role.",403)
+                            self.json({"drawers":drawers,"history":treasury.closing_history(db,drawers)})
+                        else:
+                            kind=params.get("kind")
+                            if kind not in ("orders","purchases","ledger"):
+                                raise ValueError("Choose a workspace list.")
+                            if kind in ("purchases","ledger"):
+                                require_modules(tenant,("purchases" if kind=="purchases" else "finance",))
+                                if user["role"]!="admin":
+                                    raise accounts.AccountError("This history is available to administrators.",403)
+                            if "id" in params:
+                                ids=[integer(params["id"])]
+                            else:
+                                before=integer(params["before"]) if "before" in params else 10_000_001
+                                ids=workspace_ids(db,user,kind,before,params.get("q","").lower().strip()[:250],params.get("status",""))
+                            result=staff_state(db,user,tenant["modules"],detail=(kind,ids[:WORKSPACE_PAGE]))
+                            self.json({"rows":result[kind],"next":ids[WORKSPACE_PAGE-1] if len(ids)>WORKSPACE_PAGE else None})
+                    except accounts.AccountError as error:
+                        self.json({"error":str(error)},error.status)
+                    except ValueError as error:
+                        self.json({"error":str(error)},400)
                 elif user["role"] != "admin":
                     self.json({"error":"This page is only available to administrators."},403)
                 elif path == "/api/controlled-register":
@@ -1924,6 +2217,10 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as error:
                         self.json({"error":str(error)},400)
             return
+        if path == "/pharmadesk-receiving-template.csv":
+            filename="pharmadesk-receiving-template.csv"
+            self.send((",".join(BULK_RECEIVING_HEADER)+"\r\n").encode(),"text/csv; charset=utf-8",filename=filename)
+            return
         if path == "/pharmadesk-product-template.csv":
             self.send((",".join(PRODUCT_IMPORT_HEADER)+"\r\n").encode(),
                       "text/csv; charset=utf-8",filename="pharmadesk-product-template.csv")
@@ -1968,7 +2265,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         action = ACTIONS.get(path)
-        if action is None and path not in ACCOUNT_ROUTES and path != PRODUCT_IMPORT_ROUTE and path not in PLATFORM_POSTS:
+        if action is None and path not in ACCOUNT_ROUTES and path not in (PRODUCT_IMPORT_ROUTE,"/api/bulk-receive") and path not in PLATFORM_POSTS:
             self.json({"error":"Page not found."},404)
             return
         if self.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -1979,7 +2276,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length","0"))
-            limit = {PRODUCT_IMPORT_ROUTE:2*1024*1024,"/api/pharmacy-profile":610_000}.get(path,131072)
+            limit = {PRODUCT_IMPORT_ROUTE:2*1024*1024,"/api/bulk-receive":2*1024*1024,"/api/pharmacy-profile":610_000}.get(path,131072)
             if not 1 <= length <= limit:
                 raise ValueError("Request size is invalid.")
             data = json.loads(self.rfile.read(length))
@@ -2020,6 +2317,14 @@ class Handler(BaseHTTPRequestHandler):
                     if path == "/api/order-status":
                         data["_payment_actor"]=user["name"]
                     if path == "/api/orders":
+                        data.pop("_client_staff_id",None)
+                        client_key=clean(data,"client_key",False)
+                        if client_key:
+                            existing=db.execute("SELECT id FROM orders WHERE client_staff_id=? AND client_key=?",(user["id"],client_key)).fetchone()
+                            if existing:
+                                self.json({"id":existing[0]})
+                                return
+                            data["_client_staff_id"]=user["id"]
                         if data.get("exchange_from") not in (None,"") and user["role"]!="admin":
                             raise accounts.AccountError("Only an administrator can start a replacement from a sales return.",403)
                         bases = pricing.allowed_bases(user["role"],group)
@@ -2038,18 +2343,30 @@ class Handler(BaseHTTPRequestHandler):
                         if voucher is None:
                             raise accounts.AccountError("This voucher is unavailable to your staff group.",403)
                         data["_voucher"] = voucher
-                    if path == "/api/controlled-approval":
+                    if path in ("/api/controlled-approval","/api/cash-closing"):
                         data["_actor"] = user
+                    if path == "/api/cash-closing":
+                        data["_group"] = group
                     if path == "/api/products" and "controlled" in data:
                         data["_previous_controlled"] = product_row(db,data["id"])["controlled"] if data.get("id") else 0
-                    if path == PRODUCT_IMPORT_ROUTE:
+                    if path == "/api/bulk-receive":
+                        result,status,cookie=bulk_receive(db,user,data),200,None
+                        if data.get("mode")=="post" and result["issues"]:
+                            result["error"]="The receipt has row errors. Review the file again before posting."
+                            status=400
+                    elif path == PRODUCT_IMPORT_ROUTE:
                         result, status = import_products(db,data,actor=user)
                         if status == 400:
                             result["error"] = "Fix the rows listed below and try again. No products were added."
+                        if status==200 and data.get("mode")=="import":
+                            mark_catalog_changed(db)
                         cookie = None
                     else:
                         identifier = action(db,data)
                         audit_change(db,user,path,identifier,data)
+                        if path in ("/api/orders","/api/products","/api/purchases","/api/adjustments","/api/invoice-returns",
+                                    "/api/staff-groups") or (path=="/api/order-status" and data.get("action")!="ready"):
+                            mark_catalog_changed(db)
                         result, status, cookie = {"id":identifier},200,None
             self.json(result,status,cookie)
         except (accounts.AccountError, saas.PlatformError) as error:

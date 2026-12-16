@@ -70,3 +70,22 @@ The server refuses anything outside a pharmacy's plan, and the pharmacy app hide
 ### Invoices
 
 Create an invoice for a pharmacy from the Invoices page or the pharmacy's page. It stays unpaid until you click **Mark paid**, which records the payment and extends the subscription. A payment recorded without an invoice gets a paid invoice automatically, so every payment has a document. Numbers run `INV-2026-0001`, `INV-2026-0002`, and so on. **Print** gives an A4 invoice with your business name, address and payment instructions (set them in Settings). Cancelling an unpaid invoice needs a reason; voiding a payment reopens the invoice it paid.
+
+### Recover a pharmacy from a downloaded backup
+
+Use the current repository revision with a separate PostgreSQL recovery database.
+Initialize the Pharmadesk extensions there with `python -c "import saas; saas.initialize()"`.
+Download the pharmacy's `.json.gz` backup from **Pharmacy settings**, then have the
+database operator run:
+
+```sh
+python restore_backup.py pharmacy-backup.json.gz --schema t_900001 --admin owner
+```
+
+The target must be a new schema, and the username must be an active administrator in
+the backup. The restore is transactional, validates foreign keys, and reports restored
+row counts. It prompts for a new administrator password. Other staff need password resets.
+
+Review the recovered catalogue, batch counts, invoices, balances and printed documents
+before the operator routes any live tenant to that schema. Keep the previous database
+available during the handover.

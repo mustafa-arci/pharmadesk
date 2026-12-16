@@ -742,3 +742,5 @@ dialog:has(.print-editor-form) .modal-head,.print-editor-form .modal-footer {fle
 @media(min-width:681px) {
   .print-editor-preview {position:sticky;top:0}
 }
+
+#sale-draft-tools[hidden] {display:none}
