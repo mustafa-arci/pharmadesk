@@ -140,6 +140,8 @@ dialog::backdrop {background:#1e142b83}
 #lines {display:grid;gap:7px}
 .line-item {display:grid;grid-template-columns:minmax(130px,1fr) 75px 77px 29px;align-items:end;gap:7px;padding:8px;background:#f9f7fd;border:1px solid #efebf6;border-radius:8px}
 .line-item.purchase-line {grid-template-columns:minmax(130px,1fr) 60px 87px 111px 79px 29px}
+.purchase-terms {grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
+.purchase-line-summary {grid-column:1/-1}
 .line-item .icon-btn {margin-bottom:3px}
 .line-amount {align-self:stretch;display:flex;flex-direction:column;justify-content:space-between;color:#544965;font-weight:700}
 .line-amount small {font-size:11px}

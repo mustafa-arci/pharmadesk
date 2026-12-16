@@ -244,7 +244,8 @@ def returns_and_refunds(doc, report):
             item = doc.cell_with_detail(row["item"], row["sku"]+(f" | Batch {row['batch']}" if row["batch"] else ""))
         else:
             item = " | ".join(filter(None,(row["method"],row["bank"]))) or "-"
-        reference = f"Invoice {row['invoice']} | Entered by {row['entered_by'] or 'Unavailable'}"
+        invoice = f"Invoice {row['invoice']}" if row["invoice_id"] else "Open return"
+        reference = f"{invoice} | Entered by {row['entered_by'] or 'Unavailable'}"
         rows.append((day(row["occurred"]),row["event"].title(),doc.cell_with_detail(row["reference"],reference),
                      row["counterparty"],item,"-" if row["quantity"] is None else f"{row['quantity']:,}",
                      money(row["amount"]),row["recorded_by"] or "Unavailable"))

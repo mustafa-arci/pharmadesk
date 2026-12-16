@@ -76,6 +76,7 @@ def entries(db, kind, identifier, today):
     else:
         source = db.execute("""
             SELECT p.id product_id,p.name,l.cost price,l.batch_id,b.lot,b.expiry,l.quantity,l.id purchase_line_id,
+                   COALESCE(l.line_total,l.quantity*l.cost) line_total,
                    b.quantity-COALESCE(r.reserved,0) removable
             FROM purchase_lines l JOIN batches b ON b.id=l.batch_id JOIN products p ON p.id=b.product_id
             LEFT JOIN (
@@ -92,7 +93,7 @@ def entries(db, kind, identifier, today):
         key = line_key(item,kind)
         remaining = item["quantity"] - prior[key]
         limit = remaining if kind == "sale" else min(remaining,item["removable"])
-        result.append(dict(item,key=key,remaining=max(remaining,0),max_quantity=max(limit,0),
+        result.append(dict(item,key=key,remaining=max(remaining,0),max_quantity=max(limit,0),returned_quantity=prior[key],
                            can_restock=bool(kind=="sale" and item["batch_id"] and item["expiry"]>=today)))
     return result
 
@@ -128,14 +129,20 @@ def create(db, kind, identifier, lines, reason, stamp, today, request_key):
             change = quantity
         else:
             change = 0
-        total += quantity*item["price"]
-        prepared.append((item["product_id"],batch,item["purchase_line_id"],quantity,item["price"],change))
+        amount = quantity*item["price"]
+        if kind == "purchase":
+            # Prorate by the units received, assigning any remaining cents on the final return.
+            prior = item["returned_quantity"]
+            amount = ((prior+quantity)*item["line_total"]//item["quantity"]
+                      -prior*item["line_total"]//item["quantity"])
+        total += amount
+        prepared.append((item["product_id"],batch,item["purchase_line_id"],quantity,item["price"],change,amount))
     column = invoice_column(kind)
     return_id = db.execute(f"""INSERT INTO invoice_returns({column},total,reason,created,request_key)
                              VALUES (?,?,?,?,?)""",(identifier,total,reason,stamp,request_key)).lastrowid
-    for product_id,batch,purchase_line,quantity,price,change in prepared:
-        db.execute("""INSERT INTO invoice_return_lines(return_id,product_id,batch_id,purchase_line_id,quantity,price,stock_change)
-                    VALUES (?,?,?,?,?,?,?)""",(return_id,product_id,batch,purchase_line,quantity,price,change))
+    for product_id,batch,purchase_line,quantity,price,change,amount in prepared:
+        db.execute("""INSERT INTO invoice_return_lines(return_id,product_id,batch_id,purchase_line_id,quantity,price,stock_change,amount)
+                    VALUES (?,?,?,?,?,?,?,?)""",(return_id,product_id,batch,purchase_line,quantity,price,change,amount))
         if change:
             db.execute("UPDATE batches SET quantity=quantity+? WHERE id=?",(change,batch))
     return return_id
@@ -158,7 +165,8 @@ def history(db, kind, identifier):
         WHERE r.{column}=? ORDER BY r.id DESC
     """,(identifier,))]
     for note in notes:
-        note["lines"] = [dict(row) for row in db.execute("""SELECT p.name,b.lot,l.quantity,l.price,l.stock_change
+        note["lines"] = [dict(row) for row in db.execute("""SELECT p.name,b.lot,l.quantity,l.price,l.stock_change,
+                   COALESCE(l.amount,l.quantity*l.price) amount
             FROM invoice_return_lines l JOIN products p ON p.id=l.product_id LEFT JOIN batches b ON b.id=l.batch_id
             WHERE l.return_id=? ORDER BY l.id""",(note["id"],))]
     refunds = [dict(row) for row in db.execute(f"""

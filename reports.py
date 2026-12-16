@@ -65,7 +65,7 @@ def invoice_lines(db, kind, start, end, item, contact):
             conditions.append("b.product_id=?")
             args.append(item)
         sql = """SELECT o.id invoice_id,o.invoice reference,o.created occurred,c.name counterparty,p.id item_id,p.name item,
-                 p.sku,l.quantity,l.cost unit_price,l.quantity*l.cost total,i.entered_by,b.lot batch
+                 p.sku,l.quantity,l.cost unit_price,COALESCE(l.line_total,l.quantity*l.cost) total,i.entered_by,b.lot batch
                  FROM purchases o JOIN contacts c ON c.id=o.supplier_id JOIN purchase_lines l ON l.purchase_id=o.id
                  JOIN batches b ON b.id=l.batch_id JOIN products p ON p.id=b.product_id
                  LEFT JOIN invoice_origins i ON i.kind='purchase' AND i.invoice_id=o.id"""
@@ -120,11 +120,33 @@ def return_events(db, kind, start, end, item, contact):
     refund_item = f""" AND EXISTS (SELECT 1 FROM invoice_returns r JOIN invoice_return_lines l ON l.return_id=r.id
                                   WHERE r.{link}=e.{link} AND r.created<=e.created AND l.product_id=?)""" if item is not None else ""
     args = [*params,item] if item is not None else params
+    open_events = ""
+    open_args = []
+    if sale:
+        open_where = where.replace("o.customer_id","e.customer_id")
+        open_events = f"""
+        UNION ALL
+        SELECT 'return',-e.id,l.id,e.created,'OSR-'||lpad(e.id::TEXT,GREATEST(4,length(e.id::TEXT)),'0'),
+               NULL,'Open return',COALESCE(c.name,'Walk-in customer'),a.staff_name,a.staff_name,
+               p.name,p.sku,NULL,l.quantity,0,l.quantity*l.price,NULL,NULL
+        FROM open_sale_returns e JOIN open_sale_return_lines l ON l.return_id=e.id JOIN products p ON p.id=l.product_id
+        LEFT JOIN contacts c ON c.id=e.customer_id
+        LEFT JOIN activity_log a ON a.entity='open sales return' AND a.entity_id=e.id
+        WHERE {open_where}{return_item}
+        UNION ALL
+        SELECT 'refund',-e.id,0,e.created,'OSR-'||lpad(e.id::TEXT,GREATEST(4,length(e.id::TEXT)),'0'),
+               NULL,'Open return',COALESCE(c.name,'Walk-in customer'),a.staff_name,a.staff_name,
+               NULL,NULL,NULL,NULL,NULL,e.total,'Cash',NULL
+        FROM open_sale_returns e LEFT JOIN contacts c ON c.id=e.customer_id
+        LEFT JOIN activity_log a ON a.entity='open sales return' AND a.entity_id=e.id
+        WHERE {open_where}{' AND EXISTS (SELECT 1 FROM open_sale_return_lines l WHERE l.return_id=e.id AND l.product_id=?)' if item is not None else ''}
+        """
+        open_args = args*2
     return db.execute(f"""
         SELECT 'return' event,e.id event_id,l.id line_id,e.created occurred,{return_ref} reference,
                o.id invoice_id,{invoice_ref} invoice,COALESCE(c.name,'Walk-in customer') counterparty,i.entered_by,
                a.staff_name recorded_by,p.name item,p.sku,b.lot batch,l.quantity,l.stock_change,
-               l.quantity*l.price amount,NULL method,NULL bank
+               COALESCE(l.amount,l.quantity*l.price) amount,NULL method,NULL bank
         FROM invoice_returns e {invoice_join}
         JOIN invoice_return_lines l ON l.return_id=e.id JOIN products p ON p.id=l.product_id
         LEFT JOIN batches b ON b.id=l.batch_id
@@ -138,8 +160,9 @@ def return_events(db, kind, start, end, item, contact):
         LEFT JOIN cash_accounts b ON b.id=e.cash_account_id AND b.kind='bank'
         LEFT JOIN activity_log a ON a.entity='invoice refund' AND a.entity_id=e.id
         WHERE {where}{refund_item}
+        {open_events}
         ORDER BY occurred DESC,event,event_id DESC,line_id
-    """,args*2)
+    """,args*2+open_args)
 
 
 def empty_return_totals():
@@ -242,7 +265,7 @@ def profit_loss_report(db, start, end, interval):
 
     for row in db.execute(f"""
         SELECT o.completed_at occurred,l.quantity*l.price revenue,
-               COALESCE((SELECT SUM(a.quantity*b.cost) FROM order_batches a JOIN batches b ON b.id=a.batch_id
+               COALESCE((SELECT SUM(a.quantity*COALESCE(a.unit_cost,b.cost)) FROM order_batches a JOIN batches b ON b.id=a.batch_id
                          WHERE a.order_id=o.id AND b.product_id=l.product_id),
                         l.quantity*{unit_cost_sql("l.product_id")}) cost
         FROM orders o JOIN order_lines l ON l.order_id=o.id
@@ -251,11 +274,14 @@ def profit_loss_report(db, start, end, interval):
         add(row["occurred"],"cogs",row["cost"])
     for row in db.execute(f"""
         SELECT r.created occurred,l.quantity*l.price revenue,
-               CASE WHEN l.stock_change>0 THEN l.stock_change*COALESCE(b.cost,{unit_cost_sql("l.product_id")}) ELSE 0 END restocked
+               CASE WHEN l.stock_change>0 THEN l.stock_change*COALESCE(a.unit_cost,b.cost,{unit_cost_sql("l.product_id")}) ELSE 0 END restocked
         FROM invoice_return_lines l JOIN invoice_returns r ON r.id=l.return_id LEFT JOIN batches b ON b.id=l.batch_id
+        LEFT JOIN order_batches a ON a.order_id=r.order_id AND a.batch_id=l.batch_id
         WHERE r.order_id IS NOT NULL AND r.created BETWEEN ? AND ?""",bounds):
         add(row["occurred"],"returns",row["revenue"])
         add(row["occurred"],"cogs",-row["restocked"])
+    for row in db.execute("SELECT created,total FROM open_sale_returns WHERE created BETWEEN ? AND ?",bounds):
+        add(row["created"],"returns",row["total"])
     for row in db.execute("""
         SELECT a.created occurred,-a.change*b.cost loss FROM adjustments a JOIN batches b ON b.id=a.batch_id
         WHERE a.reason<>'Opening stock import' AND a.created BETWEEN ? AND ?""",bounds):

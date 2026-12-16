@@ -1,8 +1,10 @@
 import csv
+import gzip
 import hmac
 import io
 import json
 import os
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -34,7 +36,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_2"
+SCHEMA_VERSION = "postgres_schema_3"
 
 
 def connect(schema):
@@ -66,8 +68,9 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
-    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_1'").fetchone():
+    if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
         create_purchase_drafts(db)
+        migrate_purchase_fields(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -136,6 +139,7 @@ def build_schema(db):
     audit.migrate(db)
     audit.create_invoice_origins(db)
     returns.initialize(db)
+    migrate_purchase_fields(db)
     finance.account_id(db,"income","Sales returns")
     finance.account_id(db,"expense","Purchase returns")
     if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
@@ -152,6 +156,36 @@ def create_purchase_drafts(db):
         id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES contacts(id),
         invoice TEXT NOT NULL, payload TEXT NOT NULL, total INTEGER NOT NULL,
         updated TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, UNIQUE(supplier_id,invoice))""")
+
+
+def migrate_purchase_fields(db):
+    db.executescript("""
+        ALTER TABLE products ADD COLUMN IF NOT EXISTS pack_size INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE products ADD COLUMN IF NOT EXISTS manufacturer TEXT NOT NULL DEFAULT '';
+        ALTER TABLE contacts ADD COLUMN IF NOT EXISTS contact_person TEXT NOT NULL DEFAULT '';
+        ALTER TABLE contacts ADD COLUMN IF NOT EXISTS alias TEXT NOT NULL DEFAULT '';
+        ALTER TABLE purchase_lines ADD COLUMN IF NOT EXISTS line_total INTEGER;
+        ALTER TABLE purchase_lines ADD COLUMN IF NOT EXISTS purchase_terms TEXT;
+        ALTER TABLE invoice_return_lines ADD COLUMN IF NOT EXISTS amount INTEGER;
+        ALTER TABLE order_batches ADD COLUMN IF NOT EXISTS unit_cost INTEGER;
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_rate INTEGER NOT NULL DEFAULT 0;
+        UPDATE order_batches a SET unit_cost=b.cost FROM orders o,batches b
+            WHERE a.order_id=o.id AND a.batch_id=b.id AND a.unit_cost IS NULL AND o.status IN ('paid','credit');
+        CREATE TABLE IF NOT EXISTS inventory_preferences(id INTEGER PRIMARY KEY, expiry_alert_days INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS staff_groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL, rights TEXT NOT NULL, discount_limit INTEGER NOT NULL);
+        ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS group_id INTEGER REFERENCES staff_groups(id);
+        CREATE TABLE IF NOT EXISTS voucher_templates(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+            account_id INTEGER NOT NULL REFERENCES finance_accounts(id), direction TEXT NOT NULL,
+            group_id INTEGER REFERENCES staff_groups(id));
+        ALTER TABLE ledger ADD COLUMN IF NOT EXISTS voucher_key TEXT;
+        CREATE UNIQUE INDEX IF NOT EXISTS ledger_voucher_key ON ledger(voucher_key) WHERE voucher_key IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS open_sale_returns(id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES contacts(id),
+            total INTEGER NOT NULL, reason TEXT NOT NULL, created TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS open_sale_return_lines(id INTEGER PRIMARY KEY,
+            return_id INTEGER NOT NULL REFERENCES open_sale_returns(id), product_id INTEGER NOT NULL REFERENCES products(id),
+            quantity INTEGER NOT NULL, price INTEGER NOT NULL);
+    """)
 
 
 def seed(db):
@@ -172,7 +206,7 @@ def seed(db):
         ("Saline Nasal Spray", "MED-009", "Cold & flu", "Bottle", 32000, 10, 6),
         ("Hand Sanitizer 100ml", "MED-010", "Personal care", "Bottle", 26000, 15, 49)]
     for index, (name, sku, category, unit, price, reorder, quantity) in enumerate(products, 1):
-        db.execute("INSERT INTO products VALUES (?,?,?,?,?,?,?)", (index, name, sku, category, unit, price, reorder))
+        db.execute("INSERT INTO products(id,name,sku,category,unit,price,reorder) VALUES (?,?,?,?,?,?,?)", (index, name, sku, category, unit, price, reorder))
         expiry = (date.fromisoformat(today()) + timedelta(days=45 if index == 9 else 250 + index)).isoformat()
         db.execute("INSERT INTO batches(product_id,lot,expiry,cost,quantity) VALUES (?,?,?,?,?)",
                    (index, f"LOT-{2400 + index}", expiry, price * 7 // 10, quantity))
@@ -251,6 +285,7 @@ def state(db):
     received = defaultdict(list)
     for row in records(db, """SELECT l.*, p.name, b.lot, b.expiry FROM purchase_lines l
                           JOIN batches b ON b.id=l.batch_id JOIN products p ON p.id=b.product_id"""):
+        row["purchase_terms"] = json.loads(row["purchase_terms"]) if row["purchase_terms"] else None
         received[row["purchase_id"]].append(row)
     for purchase in purchases:
         purchase["lines"] = received[purchase["id"]]
@@ -277,12 +312,27 @@ def staff_state(db, user, modules):
     result = state(db)
     result["user"] = user
     result["roles"] = accounts.ROLES
+    group = accounts.staff_group(db,user["id"],role)
+    result["staff_rights"] = group["rights"] if group else list(accounts.GROUP_RIGHTS.get(role,{}))
+    result["discount_limit"] = (10_000 if role == "admin" else group["discount_limit"] if group else 0)
+    if "finance" in modules:
+        result["voucher_templates"] = voucher_templates(db,user,group)
+    expiry_preference = db.execute("SELECT expiry_alert_days FROM inventory_preferences WHERE id=1").fetchone()
+    result["expiry_alert_days"] = expiry_preference[0] if expiry_preference else 60
     result["pages"] = accounts.PAGES[role]
     result["pharmacy_name"] = db.execute("SELECT name FROM pharmacy_profile WHERE id=1").fetchone()["name"]
     result["banks"] = treasury.choices(db) if role in ("admin","cashier") else []
     result["inventory_categories"] = records(db,"SELECT id,name FROM inventory_categories ORDER BY name_key") if role in ("admin","stockroom") else []
     if role == "admin":
         result["users"] = accounts.users(db)
+        download = db.execute("SELECT created FROM activity_log WHERE entity='backup' ORDER BY id DESC LIMIT 1").fetchone()
+        result["last_backup"] = download[0] if download else None
+        if "returns" in modules:
+            result["open_sale_returns"] = records(db,"""SELECT r.*,COALESCE(c.name,'Walk-in customer') customer,a.staff_name
+                FROM open_sale_returns r LEFT JOIN contacts c ON c.id=r.customer_id
+                LEFT JOIN activity_log a ON a.entity='open sales return' AND a.entity_id=r.id ORDER BY r.id DESC LIMIT 100""")
+        result["staff_groups"] = [accounts.group_record(row) for row in records(db,"SELECT * FROM staff_groups ORDER BY name")]
+        result["group_rights"] = accounts.GROUP_RIGHTS
         if "purchases" in modules:
             result["purchase_drafts"] = records(db,"""SELECT d.*,c.name supplier FROM purchase_drafts d
                 JOIN contacts c ON c.id=d.supplier_id ORDER BY d.updated DESC,d.id DESC""")
@@ -405,7 +455,7 @@ def reserve_batches(db, order_id, product_id, quantity):
         free = batch["quantity"] - reserved_batch(db,batch["id"])
         take = min(quantity,free)
         if take > 0:
-            db.execute("INSERT INTO order_batches VALUES (?,?,?)", (order_id,batch["id"],take))
+            db.execute("INSERT INTO order_batches(order_id,batch_id,quantity) VALUES (?,?,?)", (order_id,batch["id"],take))
             quantity -= take
         if not quantity:
             return
@@ -441,10 +491,11 @@ def create_order(db, data):
         available = sellable(db,product_id)-reserved(db,product_id)
         if quantity > available:
             raise ValueError(f"{product['name']} has {max(0,available)} units available.")
-        total += quantity * product["price"]
-        entries.append((product_id,quantity,product["price"]))
-    order_id = db.execute("INSERT INTO orders(customer_id,status,created,total,notes) VALUES (?,?,?,?,?)",
-                          (customer,"picking",now(),total,clean(data,"notes",False))).lastrowid
+        price = product["price"]-apply_percentage(product["price"],data.get("_discount_rate",0))
+        total += quantity * price
+        entries.append((product_id,quantity,price))
+    order_id = db.execute("INSERT INTO orders(customer_id,status,created,total,notes,discount_rate) VALUES (?,?,?,?,?,?)",
+                          (customer,"picking",now(),total,clean(data,"notes",False),data.get("_discount_rate",0))).lastrowid
     db.executemany("INSERT INTO order_lines VALUES (?,?,?,?)", [(order_id,*line) for line in entries])
     for product_id, quantity, _price in entries:
         reserve_batches(db,order_id,product_id,quantity)
@@ -458,7 +509,7 @@ def change_order(db, data):
     allowed = {"ready": ("picking",), "paid": ("ready",), "credit": ("ready",), "cancelled": ("picking","ready")}
     if not order or order["status"] not in allowed.get(action,()):
         raise ValueError("This order has already changed or cannot move to that step.")
-    batches = records(db, """SELECT a.*,b.expiry FROM order_batches a JOIN batches b ON b.id=a.batch_id
+    batches = records(db, """SELECT a.*,b.expiry,b.cost FROM order_batches a JOIN batches b ON b.id=a.batch_id
                           WHERE a.order_id=?""",(identifier,))
     if action in ("ready","paid","credit") and (not batches or any(batch["expiry"] < today() for batch in batches)):
         raise ValueError("A reserved batch has expired. Cancel the order and create a new one with current stock.")
@@ -471,6 +522,8 @@ def change_order(db, data):
             raise ValueError("An on-account sale requires a named customer and a positive total.")
         for batch in batches:
             db.execute("UPDATE batches SET quantity=quantity-? WHERE id=?", (batch["quantity"],batch["batch_id"]))
+            db.execute("UPDATE order_batches SET unit_cost=? WHERE order_id=? AND batch_id=?",
+                       (batch["cost"],identifier,batch["batch_id"]))
         stamp = now()
         cash_account = cash_destination(db,data,payment) if paid else None
         db.execute("UPDATE orders SET status=?,payment=?,completed_at=?,paid_at=?,cash_account_id=? WHERE id=?",
@@ -485,6 +538,17 @@ def change_order(db, data):
     return identifier
 
 
+def percentage(value):
+    rate = money(value or "0")
+    if rate > 10_000:
+        raise ValueError("Enter a percentage between 0 and 100.")
+    return rate
+
+
+def apply_percentage(amount, rate):
+    return (amount*rate+5_000)//10_000
+
+
 def purchase_details(db, data):
     supplier = contact_id(db,data.get("supplier_id"),"supplier")
     invoice = clean(data,"invoice")
@@ -496,8 +560,37 @@ def purchase_details(db, data):
         if expiry < today():
             raise ValueError("Received batches must have an expiry date of today or later.")
         quantity = integer(line.get("quantity"))
+        bonus = integer(line.get("bonus") or 0,0)
+        basis = line.get("purchase_unit","unit")
+        if basis not in ("unit","pack"):
+            raise ValueError("Choose units or packs.")
+        pack_size = product["pack_size"] if basis == "pack" else 1
+        if basis == "pack" and "pack_size" in line and integer(line["pack_size"]) != pack_size:
+            raise accounts.AccountError("This product's pack size changed. Reopen the purchase and review its quantities.",409)
+        received = integer((quantity+bonus)*pack_size)
         cost = money(line.get("cost"))
-        lines.append(dict(product_id=product["id"],lot=lot,expiry=expiry,quantity=quantity,cost=cost))
+        gross = quantity*cost
+        if gross > 10_000_000_000_000:
+            raise ValueError("Purchase line amount is too large.")
+        kind = line.get("discount_kind","amount")
+        if kind not in ("amount","percent"):
+            raise ValueError("Choose a flat or percentage discount.")
+        discount_input = line.get("discount") or "0"
+        discount = apply_percentage(gross,percentage(discount_input)) if kind == "percent" else money(discount_input)
+        if discount > gross:
+            raise ValueError("The discount exceeds the purchase line amount.")
+        discounted = gross-discount
+        gst = percentage(line.get("gst"))
+        advance = percentage(line.get("advance_tax"))
+        gst_amount = apply_percentage(discounted,gst)
+        advance_amount = apply_percentage(discounted,advance)
+        total = discounted+gst_amount+advance_amount
+        terms = dict(quantity=quantity,bonus=bonus,purchase_unit=basis,pack_size=pack_size,
+                     cost=str(Decimal(cost)/100),discount_kind=kind,discount=str(discount_input),
+                     gst=str(Decimal(gst)/100),advance_tax=str(Decimal(advance)/100),
+                     discount_amount=discount,gst_amount=gst_amount,advance_amount=advance_amount)
+        lines.append(dict(product_id=product["id"],lot=lot,expiry=expiry,quantity=received,
+                          cost=(total+received//2)//received,total=total,terms=terms))
     return supplier,invoice,lines
 
 
@@ -515,10 +608,9 @@ def save_purchase_draft(db, data):
     supplier,invoice,lines = purchase_details(db,data)
     if db.execute("SELECT 1 FROM purchases WHERE supplier_id=? AND invoice=?",(supplier,invoice)).fetchone():
         raise accounts.AccountError("That supplier invoice has already been posted.",409)
-    total = sum(line["cost"]*line["quantity"] for line in lines)
-    for line in lines:
-        line["cost"] = str(Decimal(line["cost"])/100)
-    payload = json.dumps(dict(lines=lines,paid=data.get("paid") is True,method=data.get("method"),bank_id=data.get("bank_id")))
+    total = sum(line["total"] for line in lines)
+    saved_lines = [dict(product_id=line["product_id"],lot=line["lot"],expiry=line["expiry"],**line["terms"]) for line in lines]
+    payload = json.dumps(dict(lines=saved_lines,paid=data.get("paid") is True,method=data.get("method"),bank_id=data.get("bank_id")))
     if identifier is None:
         return db.execute("""INSERT INTO purchase_drafts(supplier_id,invoice,payload,total,updated)
             VALUES (?,?,?,?,?)""",(supplier,invoice,payload,total,now())).lastrowid
@@ -543,12 +635,15 @@ def receive_purchase(db, data):
             raise ValueError(f"Batch {lot} already has a different expiry date.")
         if batch:
             batch_id = batch["id"]
-            db.execute("UPDATE batches SET quantity=quantity+?,cost=? WHERE id=?", (quantity,cost,batch_id))
+            combined = quantity+batch["quantity"]
+            value = line["total"]+batch["quantity"]*batch["cost"]
+            db.execute("UPDATE batches SET quantity=?,cost=? WHERE id=?", (combined,(value+combined//2)//combined,batch_id))
         else:
             batch_id = db.execute("INSERT INTO batches(product_id,lot,expiry,cost,quantity) VALUES (?,?,?,?,?)",
                                   (product_id,lot,expiry,cost,quantity)).lastrowid
-        db.execute("INSERT INTO purchase_lines(purchase_id,batch_id,quantity,cost) VALUES (?,?,?,?)",(identifier,batch_id,quantity,cost))
-        total += cost * quantity
+        db.execute("""INSERT INTO purchase_lines(purchase_id,batch_id,quantity,cost,line_total,purchase_terms)
+                   VALUES (?,?,?,?,?,?)""",(identifier,batch_id,quantity,cost,line["total"],json.dumps(line["terms"])))
+        total += line["total"]
     db.execute("UPDATE purchases SET total=? WHERE id=?",(total,identifier))
     if data.get("paid") is True and total:
         pay_purchase(db,{"id":identifier,"method":data.get("method",""),"bank_id":data.get("bank_id")})
@@ -619,6 +714,36 @@ def create_invoice_return(db, data):
     return returns.create(db,kind,identifier,lines,reason,now(),today(),key)
 
 
+def create_open_sale_return(db, data):
+    key = return_request_key(db,"open_sale_returns",data)
+    if not key:
+        raise ValueError("Open a new return form before recording this refund.")
+    reason = clean(data,"reason")
+    customer = contact_id(db,data["customer_id"],"customer") if data.get("customer_id") else None
+    lines = []
+    seen = set()
+    for line in line_items(data):
+        product = product_row(db,line.get("product_id"))
+        quantity = integer(line.get("quantity"))
+        price = money(line.get("price"),1)
+        if price > product["price"] or product["id"] in seen:
+            raise ValueError("Add each product once and enter a refund rate no higher than its current selling price.")
+        seen.add(product["id"])
+        lines.append((product["id"],quantity,price))
+    total = sum(quantity*price for _,quantity,price in lines)
+    if total > 10_000_000_000:
+        raise ValueError("The return amount is too large.")
+    stamp = now()
+    account = cash_destination(db,{},"Cash")
+    identifier = db.execute("""INSERT INTO open_sale_returns(customer_id,total,reason,created,request_key)
+        VALUES (?,?,?,?,?)""",(customer,total,reason,stamp,key)).lastrowid
+    db.executemany("INSERT INTO open_sale_return_lines(return_id,product_id,quantity,price) VALUES (?,?,?,?)",
+                   [(identifier,*line) for line in lines])
+    ledger(db,"income","Sales returns",f"Open cash return · OSR-{identifier:04d}",-total,"open_sale_return",identifier,
+           method="Cash",cash_account=account)
+    return identifier
+
+
 def refund_invoice_return(db, data):
     kind = data.get("kind")
     identifier = integer(data.get("invoice_id"))
@@ -653,8 +778,13 @@ def save_contact(db, data):
     if data.get("id"):
         identifier = contact_id(db,data["id"],kind)
         db.execute("UPDATE contacts SET name=?,phone=?,address=? WHERE id=?",(*fields,identifier))
-        return identifier
-    return db.execute("INSERT INTO contacts(kind,name,phone,address) VALUES (?,?,?,?)",(kind,*fields)).lastrowid
+    else:
+        identifier = db.execute("INSERT INTO contacts(kind,name,phone,address) VALUES (?,?,?,?)",(kind,*fields)).lastrowid
+    if kind == "supplier":
+        for key in ("contact_person","alias"):
+            if key in data:
+                db.execute(f"UPDATE contacts SET {key}=? WHERE id=?",(clean(data,key,False),identifier))
+    return identifier
 
 
 def product_fields(data):
@@ -716,8 +846,13 @@ def save_product(db, data):
     if data.get("id"):
         identifier = product_row(db,data["id"])["id"]
         db.execute("UPDATE products SET name=?,sku=?,category=?,unit=?,price=?,reorder=? WHERE id=?",(*fields,identifier))
-        return identifier
-    return insert_product(db,fields)
+    else:
+        identifier = insert_product(db,fields)
+    if "pack_size" in data:
+        db.execute("UPDATE products SET pack_size=? WHERE id=?",(integer(data["pack_size"]),identifier))
+    if "manufacturer" in data:
+        db.execute("UPDATE products SET manufacturer=? WHERE id=?",(clean(data,"manufacturer",False),identifier))
+    return identifier
 
 
 PRODUCT_IMPORT_LIMIT = 5000
@@ -848,6 +983,104 @@ def add_entry(db, data):
     return finance.post_entry(db,account,clean(data,"description"),amount,now(),method=method,cash_account=cash_account)
 
 
+def save_inventory_preferences(db, data):
+    days = integer(data.get("expiry_alert_days"))
+    if days > 730:
+        raise ValueError("Enter an alert period from 1 to 730 days.")
+    db.execute("""INSERT INTO inventory_preferences(id,expiry_alert_days) VALUES (1,?)
+                   ON CONFLICT(id) DO UPDATE SET expiry_alert_days=excluded.expiry_alert_days""",(days,))
+    return 1
+
+
+def save_staff_group(db, data):
+    role = data.get("role")
+    rights = data.get("rights")
+    if not isinstance(role,str) or role not in accounts.GROUP_RIGHTS:
+        raise ValueError("Choose Sales agent, Stockroom or Cashier as the base role.")
+    if not isinstance(rights,list) or any(not isinstance(right,str) or right not in accounts.GROUP_RIGHTS[role] for right in rights):
+        raise ValueError("Choose permissions available to the base role.")
+    limit = percentage(data.get("discount_limit")) if "orders" in rights else 0
+    name = clean(data,"name")
+    fields = (name,role,",".join(sorted(set(rights))),limit)
+    if data.get("id") is None:
+        return db.execute("INSERT INTO staff_groups(name,role,rights,discount_limit) VALUES (?,?,?,?)",fields).lastrowid
+    identifier = integer(data["id"])
+    group = db.execute("SELECT role FROM staff_groups WHERE id=?",(identifier,)).fetchone()
+    if not group or group["role"] != role:
+        raise ValueError("Choose an existing group. Its base role is set when the group is created.")
+    db.execute("UPDATE staff_groups SET name=?,role=?,rights=?,discount_limit=? WHERE id=?",(*fields,identifier))
+    return identifier
+
+
+def staff_group_id(db, data, user_id):
+    role = data.get("role")
+    identifier = data.get("group_id")
+    if identifier in (None,""):
+        if "group_id" not in data:
+            existing = db.execute("SELECT group_id FROM staff_users WHERE id=?",(user_id,)).fetchone()[0]
+            if existing and accounts.staff_group(db,user_id,role):
+                return existing
+        return None
+    group = db.execute("SELECT id FROM staff_groups WHERE id=? AND role=?",(integer(identifier),role)).fetchone()
+    if group is None:
+        raise ValueError("Choose a group with the same base role as the staff member.")
+    return group["id"]
+
+
+def voucher_templates(db, user, group):
+    sql = """SELECT v.*,a.kind,a.name account_name FROM voucher_templates v
+             JOIN finance_accounts a ON a.id=v.account_id"""
+    if user["role"] == "admin":
+        return records(db,sql+" ORDER BY v.name")
+    return records(db,sql+" WHERE v.group_id=? ORDER BY v.name",(group["id"],)) if group else []
+
+
+def save_voucher_template(db, data):
+    name = clean(data,"name")
+    account_id = integer(data.get("account_id"))
+    account = db.execute("SELECT kind FROM finance_accounts WHERE id=?",(account_id,)).fetchone()
+    if not account:
+        raise ValueError("Choose an existing account.")
+    direction = data.get("direction", "") if account["kind"] == "equity" else ""
+    if account["kind"] == "equity" and direction not in ("contribution","withdrawal"):
+        raise ValueError("Choose contribution or withdrawal for this equity account.")
+    group = integer(data["group_id"]) if data.get("group_id") else None
+    if group and not db.execute("SELECT 1 FROM staff_groups WHERE id=?",(group,)).fetchone():
+        raise ValueError("Choose an existing staff group.")
+    fields = (name,account_id,direction,group)
+    if not data.get("id"):
+        return db.execute("INSERT INTO voucher_templates(name,account_id,direction,group_id) VALUES (?,?,?,?)",fields).lastrowid
+    identifier = integer(data["id"])
+    if not db.execute("SELECT 1 FROM voucher_templates WHERE id=?",(identifier,)).fetchone():
+        raise ValueError("Choose an existing voucher template.")
+    db.execute("UPDATE voucher_templates SET name=?,account_id=?,direction=?,group_id=? WHERE id=?",(*fields,identifier))
+    return identifier
+
+
+def post_voucher(db, data):
+    voucher = data["_voucher"]
+    request_key = clean(data,"request_key")
+    if db.execute("SELECT 1 FROM ledger WHERE voucher_key=?",(request_key,)).fetchone():
+        raise accounts.AccountError("This cash voucher was already posted.",409)
+    identifier = add_entry(db,dict(kind=voucher["kind"],account_id=voucher["account_id"],direction=voucher["direction"],
+                                amount=data.get("amount"),description=clean(data,"description"),method="Cash"))
+    db.execute("UPDATE ledger SET voucher_key=? WHERE id=?",(request_key,identifier))
+    return identifier
+
+
+def pharmacy_export(db, slug):
+    archive = {"format":"pharmadesk-pharmacy-data-v1","pharmacy":slug,"created":now(),"tables":{}}
+    catalog = records(db,"""SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=current_schema()
+                            ORDER BY tablename""")
+    for entry in catalog:
+        table = entry["tablename"]
+        if table in ("staff_sessions","login_failures") or not re.fullmatch(r"[a-z_][a-z0-9_]*",table):
+            continue
+        expression = "to_jsonb(t)-'password_hash'" if table == "staff_users" else "to_jsonb(t)"
+        archive["tables"][table] = [row[0] for row in db.execute(f'SELECT {expression} FROM "{table}" t')]
+    return gzip.compress(json.dumps(archive,ensure_ascii=False,separators=(",",":")).encode())
+
+
 def add_finance_account(db, data):
     kind = data.get("kind")
     if kind not in finance.HEADS:
@@ -898,6 +1131,9 @@ def payment_detail(db, method, bank_id=None):
 
 def audit_change(db, user, path, identifier, data):
     stamp = now()
+    if path == "/api/open-sale-returns":
+        audit.log(db,user,stamp,"Recorded open cash return","open sales return",identifier,f"OSR-{identifier:04d}",data["reason"].strip())
+        return
     if path in ("/api/orders","/api/order-status"):
         status = "picking" if path == "/api/orders" else data["action"]
         db.execute("""INSERT INTO order_activity(order_id,status,staff_id,created,staff_name)
@@ -957,10 +1193,18 @@ def audit_change(db, user, path, identifier, data):
         event = ("Adjusted stock","stock",row["sku"],f"{row['lot']} · {row['change']:+d} units · {row['reason']}")
     elif path == "/api/finance-accounts":
         event = ("Added finance account","finance account",data["name"],data["kind"])
-    elif path == "/api/ledger":
+    elif path == "/api/inventory-preferences":
+        event = ("Updated inventory preferences","settings","Expiry alerts",f"{data['expiry_alert_days']} days")
+    elif path == "/api/staff-groups":
+        event = ("Updated staff group","staff group",data["name"],accounts.ROLES[data["role"]])
+    elif path in ("/api/ledger","/api/vouchers"):
         row = db.execute("SELECT payment_method,cash_account_id FROM ledger WHERE id=?",(identifier,)).fetchone()
         detail = " · ".join(filter(None,(data["description"],payment_detail(db,row["payment_method"],row["cash_account_id"]))))
-        event = ("Recorded financial entry","transaction",f"TX-{identifier}",detail)
+        if path == "/api/vouchers":
+            detail = f"{data['_voucher']['name']} · {detail}"
+        event = ("Posted cash voucher" if path == "/api/vouchers" else "Recorded financial entry","transaction",f"TX-{identifier}",detail)
+    elif path == "/api/voucher-templates":
+        event = ("Updated voucher template","voucher template",data["name"],"")
     elif path == "/api/banks":
         event = ("Added bank","cash account",data["name"],"")
     elif path == "/api/cash-opening":
@@ -979,6 +1223,10 @@ def audit_change(db, user, path, identifier, data):
 
 ACTIONS = {"/api/orders":create_order,"/api/order-status":change_order,"/api/purchases":receive_purchase,
            "/api/purchase-drafts":save_purchase_draft,
+           "/api/inventory-preferences":save_inventory_preferences,
+           "/api/staff-groups":save_staff_group,
+           "/api/open-sale-returns":create_open_sale_return,
+           "/api/voucher-templates":save_voucher_template,"/api/vouchers":post_voucher,
            "/api/purchase-payment":pay_purchase,"/api/customer-payment":pay_customer,"/api/finance-accounts":add_finance_account,
            "/api/contacts":save_contact,"/api/products":save_product,"/api/adjustments":adjust_stock,"/api/ledger":add_entry,
            "/api/inventory-categories":add_inventory_category,
@@ -992,6 +1240,8 @@ PAGE_MODULES = {"purchases":{"purchases"},"suppliers":{"purchases"},"finance":{"
                 "reports":{"reports","profit_loss"},"activity":{"activity"}}  # any one of these
 POST_MODULES = {"/api/purchases":"purchases","/api/purchase-payment":"purchases","/api/ledger":"finance",
                 "/api/purchase-drafts":"purchases",
+                "/api/open-sale-returns":"returns",
+                "/api/voucher-templates":"finance","/api/vouchers":"finance",
                 "/api/finance-accounts":"finance","/api/banks":"finance","/api/cash-opening":"finance",
                 "/api/cash-transfer":"finance","/api/invoice-returns":"returns","/api/invoice-refunds":"returns",
                 "/api/product-import":"import"}
@@ -1060,6 +1310,8 @@ def can_update(db, path, data, role):
         return True
     if path == "/api/orders":
         return role == "sales"
+    if path == "/api/vouchers":
+        return role in accounts.GROUP_RIGHTS
     if path == "/api/contacts":
         return role == "sales" and data.get("kind") == "customer"
     if path == "/api/order-status":
@@ -1165,6 +1417,8 @@ class Handler(BaseHTTPRequestHandler):
         if tenant["subscription"]["locked"]:
             raise accounts.AccountError(LOCKED_MESSAGE,402)
         identifier = accounts.save_user(db,data,user)
+        group_id = staff_group_id(db,data,identifier)
+        db.execute("UPDATE staff_users SET group_id=? WHERE id=?",(group_id,identifier))
         limit = tenant.get("max_users")
         if limit and db.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0] > limit:
             raise accounts.AccountError(f"Your {tenant['plan_name']} plan allows up to {limit} active staff accounts. "
@@ -1259,7 +1513,7 @@ class Handler(BaseHTTPRequestHandler):
             self.platform_get(path,url.query)
             return
         if path in ("/api/session","/api/state","/api/contact-ledger","/api/activity","/api/reports","/api/reports/pdf",
-                    "/api/pharmacy-profile","/api/invoice-returns"):
+                    "/api/pharmacy-profile","/api/invoice-returns","/api/pharmacy-backup"):
             with database.connect(saas.PLATFORM) as db:
                 db.execute("BEGIN")
                 tenant = self.open_tenant(db,self.pharmacy_slug())
@@ -1290,6 +1544,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(branding.get(db))
                 elif user["role"] != "admin":
                     self.json({"error":"This page is only available to administrators."},403)
+                elif path == "/api/pharmacy-backup":
+                    db.execute("BEGIN IMMEDIATE")
+                    archive = pharmacy_export(db,tenant["slug"])
+                    audit.log(db,user,now(),"Exported pharmacy backup","backup",1,tenant["slug"],"")
+                    self.send(archive,"application/gzip",filename=f"pharmadesk-{tenant['slug']}-{today()}.json.gz")
                 elif path == "/api/activity":
                     query = parse_qs(url.query)
                     before = query.get("before",[None])[0]
@@ -1410,6 +1669,22 @@ class Handler(BaseHTTPRequestHandler):
                     require_modules(tenant,post_modules(path,data))
                     if not can_update(db,path,data,user["role"]):
                         raise accounts.AccountError("Your role does not have permission for this action.",403)
+                    group = accounts.staff_group(db,user["id"],user["role"])
+                    right = {"/api/orders":"orders","/api/contacts":"customers","/api/order-status":data.get("action")}.get(path)
+                    if right and group and right not in group["rights"]:
+                        raise accounts.AccountError("Your staff group does not have permission for this action.",403)
+                    if path == "/api/orders":
+                        rate = percentage(data.get("discount"))
+                        limit = 10_000 if user["role"] == "admin" else group["discount_limit"] if group else 0
+                        if rate > limit:
+                            raise ValueError("The discount exceeds your staff group's limit.")
+                        data["_discount_rate"] = rate
+                    if path == "/api/vouchers":
+                        voucher_id = integer(data.get("voucher_id"))
+                        voucher = next((item for item in voucher_templates(db,user,group) if item["id"] == voucher_id),None)
+                        if voucher is None:
+                            raise accounts.AccountError("This voucher is unavailable to your staff group.",403)
+                        data["_voucher"] = voucher
                     if path == PRODUCT_IMPORT_ROUTE:
                         result, status = import_products(db,data,actor=user)
                         if status == 400:

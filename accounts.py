@@ -23,6 +23,11 @@ VISIBLE_ORDER_STATUSES = {
     "cashier": {"ready", "paid"},
 }
 ORDER_ACTIONS = {"sales": {"cancelled"}, "stockroom": {"ready"}, "cashier": {"paid"}}
+GROUP_RIGHTS = {
+    "sales": {"orders":"Create sales", "cancelled":"Cancel orders", "customers":"Manage customers"},
+    "stockroom": {"ready":"Mark orders ready"},
+    "cashier": {"paid":"Record checkout payments"},
+}
 SESSION_SECONDS = 12 * 60 * 60
 PASSWORD_ITERATIONS = 600_000
 USERNAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_.-]{2,31}")
@@ -98,7 +103,20 @@ def public_user(row):
 
 
 def users(db):
-    return [public_user(row) for row in db.execute(f"SELECT {PERSON_FIELDS} FROM staff_users ORDER BY name,username")]
+    return [dict(public_user(row),group_id=row["group_id"]) for row in db.execute(
+        f"SELECT {PERSON_FIELDS},group_id FROM staff_users ORDER BY name,username")]
+
+
+def staff_group(db, user, role):
+    row = db.execute("""SELECT g.* FROM staff_groups g JOIN staff_users u ON u.group_id=g.id
+        WHERE u.id=? AND g.role=?""",(user,role)).fetchone()
+    return group_record(row) if row else None
+
+
+def group_record(row):
+    record = dict(row)
+    record["rights"] = record["rights"].split(",") if record["rights"] else []
+    return record
 
 
 def create_user(db, data, role):

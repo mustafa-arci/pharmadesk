@@ -111,12 +111,16 @@ const REPORT_NEEDS = {sales:['reports'],inventory:['reports'],purchases:['report
   'sales-returns':['reports','returns'],'purchase-returns':['reports','purchases','returns'],'profit-loss':['profit_loss']};
 const ACTION_NEEDS = {'new-purchase':['purchases'],'edit-purchase-draft':['purchases'],'receive-item':['purchases'],'go-purchases':['purchases'],'new-supplier':['purchases'],
   'purchase-returns':['returns'],'sale-returns':['returns'],'new-expense':['finance'],'new-income':['finance'],'new-capital':['finance'],
+  'open-sale-returns':['returns'],'new-open-return':['returns'],
   'go-finance':['finance'],'finance-accounts':['finance'],'new-finance-account':['finance'],'add-bank':['finance'],
-  'cash-opening':['finance'],'fund-transfer':['finance'],'bulk-products':['import'],'print-labels':['barcodes'],
+  'cash-opening':['finance'],'fund-transfer':['finance'],'voucher-templates':['finance'],'post-voucher':['finance'],'bulk-products':['import'],'print-labels':['barcodes'],
   'report-sales':REPORT_NEEDS.sales,'report-inventory':REPORT_NEEDS.inventory,
   'report-sales-returns':REPORT_NEEDS['sales-returns'],'report-purchase-returns':REPORT_NEEDS['purchase-returns']};
 const has = (...modules) => !data?.modules || modules.every(module=>data.modules.includes(module));
-const allowedAction = name => !ACTION_NEEDS[name] || has(...ACTION_NEEDS[name]);
+const staffRight=key=>isAdmin()||data?.staff_rights?.includes(key);
+const ACTION_RIGHTS={'new-sale':'orders','new-customer':'customers','edit-contact':'customers','cancel-order':'cancelled'};
+const allowedAction = name => (!ACTION_NEEDS[name] || has(...ACTION_NEEDS[name]))&&
+  (!ACTION_RIGHTS[name]||staffRight(ACTION_RIGHTS[name]));
 const visibleReportTypes = () => reportTypes.filter(([type])=>has(...(REPORT_NEEDS[type]||['reports'])));
 function stripUnavailable(root) {
   if (root.dataset?.action && !allowedAction(root.dataset.action)) { root.remove(); return; }
@@ -126,9 +130,9 @@ new MutationObserver(changes=>{
   for (const change of changes) for (const node of change.addedNodes) if (node.nodeType===1) stripUnavailable(node);
 }).observe(document.body,{childList:true,subtree:true});
 const isStockroom = () => data?.user.role==='stockroom';
-const canCreateSale = () => ['admin','sales'].includes(data?.user.role);
-const canPick = () => isAdmin() || isStockroom();
-const canPay = () => ['admin','cashier'].includes(data?.user.role);
+const canCreateSale = () => staffRight('orders');
+const canPick = () => staffRight('ready');
+const canPay = () => staffRight('paid');
 const roleDetails = {
   admin:'Manage staff, sales, inventory, purchases, contacts and finances.',
   sales:'Create orders, cancel orders awaiting picking and manage customers.',
@@ -422,6 +426,7 @@ function dashboard() {
   if (!canCreateSale()) shortcuts.push(['Open sales list','receipt','go-sales']);
   if (isStockroom()) shortcuts.push(['Inventory dashboard','stack','go-inventory-dashboard'],['Browse inventory','box','go-inventory']);
   if (role==='cashier') shortcuts.push(['Paid orders','check','sales-completed']);
+  if (data.voucher_templates?.length) shortcuts.push(['Post cash voucher','wallet','post-voucher']);
   const recent=[...data.orders].filter(order=>order.completed_at).sort((a,b)=>b.completed_at.localeCompare(a.completed_at) || b.id-a.id);
   const finance=isAdmin()?dashboardPanel('Collections',chart(),
     `<label class="select-wrap"><span class="sr-only">Sales period</span><select id="period">
@@ -488,7 +493,8 @@ function inventoryDashboard() {
   const products=data.products;
   const productNames=new Map(products.map(item=>[item.id,item]));
   const low=products.filter(item=>item.available<=item.reorder).sort((left,right)=>left.available-right.available||left.name.localeCompare(right.name));
-  const horizon=shiftDay(data.today,60);
+  const days=data.expiry_alert_days??60;
+  const horizon=shiftDay(data.today,days);
   const stocked=data.batches.filter(batch=>batch.quantity>0);
   const expiring=stocked.filter(batch=>batch.expiry>=data.today&&batch.expiry<=horizon);
   const expired=stocked.filter(batch=>batch.expiry<data.today);
@@ -506,7 +512,7 @@ function inventoryDashboard() {
       ${dashboardTile('Catalogue',fmt.format(products.length),`${data.inventory_categories.length} categories`,'box','violet',action('go-inventory'))}
       ${dashboardTile('Available units',fmt.format(totals),'Unexpired and unreserved','stack','blue',action('go-inventory'))}
       ${dashboardTile('Low stock',fmt.format(low.length),`${low.filter(item=>item.available===0).length} out of stock`,'alert','amber',action('desk-low-stock'))}
-      ${dashboardTile('Expiry alerts',fmt.format(expiring.length+expired.length),`${expired.length} expired · ${expiring.length} within 60 days`,'clock','mint',action(expired.length?'desk-expired-stock':'desk-expiring-stock'))}
+      ${dashboardTile('Expiry alerts',fmt.format(expiring.length+expired.length),`${expired.length} expired · ${expiring.length} within ${days} days`,'clock','mint',action(expired.length?'desk-expired-stock':'desk-expiring-stock'))}
     </section>
     <div class="workbench-grid">
       <div class="workbench-column">
@@ -534,7 +540,7 @@ function inventoryAlerts(low,expiring,expired,productNames) {
       return `<tr><td class="primary-cell">${esc(product?.name||'Product')}</td><td>${esc(batch.lot)}</td><td class="nowrap">${dateLabel(batch.expiry)}</td>
         <td>${batch.quantity}</td><td class="right">${isAdmin()&&active==='expired'?btn('Adjust',null,action('adjust',batch.id),'small'):
         btn('Batches',null,action('product-details',batch.product_id),'small')}</td></tr>`;
-    }).join(''),active==='expiry'?'No stocked batches expire in the next 60 days.':'No expired batches remain in stock.');
+    }).join(''),active==='expiry'?`No stocked batches expire in the next ${data.expiry_alert_days??60} days.`:'No expired batches remain in stock.');
   const open=active==='low'?'view-low-stock':active==='expiry'?'view-expiring-stock':'view-expired-stock';
   return dashboardPanel('Stock alerts',`<div class="queue-toolbar">${controls}</div>${rows}`,
     btn('View inventory','arrow',action(open),'small'));
@@ -567,7 +573,7 @@ function metric(label,value,image,color,detail) {
 function salesCollections() {
   const totals = {};
   for (const entry of data.ledger) {
-    if (!['sale','customer_payment','sales_return_refund'].includes(entry.source)) continue;
+    if (!['sale','customer_payment','sales_return_refund','open_sale_return'].includes(entry.source)) continue;
     const day = entry.created.slice(0,10);
     totals[day] = (totals[day] || 0) + entry.amount;
   }
@@ -612,7 +618,9 @@ function salesPage() {
     salesTab==='completed'?['paid','credit'].includes(order.status):order.status===salesTab)
     && matches(orderNo(order.id),order.customer,order.entered_by,...order.lines.map(line=>line.name)));
   const headers = ['Order','Customer','Created','Items','Status',...(isStockroom()?[]:['Total']),''];
-  return heading(...content,canCreateSale()?btn('New sale','plus',action('new-sale'),'primary'):'')+
+  const tools=`<div class="heading-actions">${isAdmin()?btn('Open cash returns','receipt',action('open-sale-returns')):''}
+    ${canCreateSale()?btn('New sale','plus',action('new-sale'),'primary'):''}</div>`;
+  return heading(...content,tools)+
     `<section class="panel"><div class="list-toolbar">${tabs(salesTab,categories,'sales')}${searchBox('Search orders…')}</div>
     ${table(headers,orders.map(order=>`<tr>
       <td class="primary-cell">${orderNo(order.id)}${invoiceOrigin(order.entered_by)}</td><td>${esc(order.customer)}</td>
@@ -624,7 +632,7 @@ function salesPage() {
 
 function inventoryPage() {
   const categories = data.inventory_categories.map(category=>[category.name.toLowerCase(),category.name]);
-  const expiringUntil=shiftDay(data.today,60);
+  const expiringUntil=shiftDay(data.today,data.expiry_alert_days??60);
   const matchesExpiry=batch=>batch.quantity>0&&(
     inventoryTab==='expiry'&&batch.expiry>=data.today&&batch.expiry<=expiringUntil ||
     inventoryTab==='expired'&&batch.expiry<data.today);
@@ -716,7 +724,8 @@ function financePage() {
   const capital = data.ledger.filter(l=>l.kind==='equity'&&l.created.startsWith(data.today)).reduce((n,l)=>n+l.amount,0);
   const entries = data.ledger.filter(l=>(financeTab==='all'||financeTab===l.kind)&&matches(l.description,l.account,financeHeads[l.kind],l.entered_by));
   return heading('Income & expenses','Review cash activity and manage the accounts used for each entry.',`<div class="heading-actions">
-    ${btn('Accounts',null,action('finance-accounts'))}${btn('Add income','plus',action('new-income'))}${btn('Add expense','plus',action('new-expense'))}
+    ${btn('Accounts',null,action('finance-accounts'))}${btn('Voucher templates',null,action('voucher-templates'))}
+    ${data.voucher_templates?.length?btn('Post voucher',null,action('post-voucher')):''}${btn('Add income','plus',action('new-income'))}${btn('Add expense','plus',action('new-expense'))}
     ${btn('Add capital','plus',action('new-capital'),'primary')}</div>`)+
     `<div class="metrics">${metric('Income today',cash(income),'wallet','mint','Sales collections and other income')}${metric('Expenses today',cash(expense),'receipt','amber','Supplier payments and other expenses')}
     ${metric('Net income less expenses',cash(income-expense),'trend','violet','Today’s recorded activity')}${metric('Capital movement today',cash(capital),'wallet','blue','Contributions less withdrawals')}</div>
@@ -744,11 +753,12 @@ function cashPanel() {
 
 function contactsPage(kind) {
   const title = kind==='customer'?'Customers':'Suppliers';
-  const entries = data.contacts.filter(c=>c.kind===kind&&matches(c.name,c.phone,c.address));
+  const entries = data.contacts.filter(c=>c.kind===kind&&matches(c.name,c.phone,c.address,c.alias,c.contact_person));
   const headers = ['Name','Phone','Address',...(isAdmin()?['Balance due']:[]),''];
   return heading(title, isAdmin()?`Manage ${kind} details and review account balances.`:`Manage ${kind} names, phone numbers and addresses.`,btn('Add '+kind,'plus',action('new-'+kind),'primary'))+
     `<section class="panel"><div class="list-toolbar"><h2>${title}</h2>${searchBox('Search '+title.toLowerCase()+'…')}</div>${table(headers,entries.map(c=>`<tr>
-      <td class="primary-cell">${esc(c.name)}</td><td>${esc(c.phone||'—')}</td><td>${esc(c.address||'—')}</td>
+      <td class="primary-cell">${esc(c.name)}${c.alias?`<small class="cell-sub">${esc(c.alias)}</small>`:''}</td>
+      <td>${esc(c.phone||'—')}${c.contact_person?`<small class="cell-sub">${esc(c.contact_person)}</small>`:''}</td><td>${esc(c.address||'—')}</td>
       ${isAdmin()?`<td class="primary-cell nowrap">${cash(c.balance)}</td>`:''}
       <td class="right"><div class="row-actions">${isAdmin()?btn('Ledger','receipt',action('contact-ledger',c.id),'small'):''}
       ${btn('Edit','edit',action('edit-contact',c.id),'small')}</div></td></tr>`).join(''),`No ${title.toLowerCase()} found.`)}</section>`;
@@ -789,14 +799,19 @@ async function loadActivity(before) {
 
 function usersPage() {
   const users = data.users.filter(user=>matches(user.name,user.username,data.roles[user.role]));
+  const groups=data.staff_groups||[];
   return heading('Users & roles','Manage staff accounts and control access to the pharmacy workspace.',
     btn('Add user','plus',action('new-user'),'primary'))+
     `<section class="panel"><div class="list-toolbar"><h2>Staff accounts</h2>${searchBox('Search staff…')}</div>
     ${table(['Name','Username','Role','Status',''],users.map(user=>`<tr>
       <td class="primary-cell">${esc(user.name)}${user.id===data.user.id?'<small class="cell-sub">Your account</small>':''}</td>
-      <td>${esc(user.username)}</td><td>${esc(data.roles[user.role])}</td>
+      <td>${esc(user.username)}</td><td>${esc(data.roles[user.role])}${user.group_id?`<small class="cell-sub">${esc(groups.find(group=>group.id===user.group_id)?.name)}</small>`:''}</td>
       <td>${user.active?badge('paid','Active'):badge('cancelled','Inactive')}</td>
       <td class="right">${btn('Edit','edit',action('edit-user',user.id),'small')}</td></tr>`).join(''),'No matching staff accounts.')}</section>
+    <section class="panel role-panel"><div class="panel-head"><h2>Staff groups</h2>${btn('Add group','plus',action('new-staff-group'))}</div>
+    ${table(['Group','Base role','Permissions','Discount limit',''],groups.map(group=>`<tr><td>${esc(group.name)}</td><td>${esc(data.roles[group.role])}</td>
+      <td>${esc(group.rights.map(right=>data.group_rights[group.role][right]).join(', ')||'View only')}</td><td>${group.discount_limit/100}%</td>
+      <td class="right">${btn('Edit','edit',action('edit-staff-group',group.id),'small')}</td></tr>`).join(''),'No custom staff groups configured.')}</section>
     <section class="panel role-panel"><div class="panel-head"><h2>Role permissions</h2></div>
     <dl class="role-permissions">${Object.entries(data.roles).map(([key,label])=>`<div><dt>${esc(label)}</dt><dd>${esc(roleDetails[key])}</dd></div>`).join('')}</dl></section>`;
 }
@@ -886,12 +901,12 @@ function returnReport(result) {
     <td>${fmt.format(row.refunds)}</td><td class="primary-cell nowrap">${cash(row.refund_value)}</td></tr>`).join('');
   const rows=result.details.map(row=>`<tr><td class="nowrap">${dateLabel(row.occurred)}</td>
     <td>${row.event==='return'?badge('ready','Return'):badge('paid','Refund')}</td>
-    <td class="primary-cell">${esc(row.reference)}<small class="cell-sub">Invoice ${esc(row.invoice)}</small>${invoiceOrigin(row.entered_by)}</td>
+    <td class="primary-cell">${esc(row.reference)}<small class="cell-sub">${row.invoice_id?`Invoice ${esc(row.invoice)}`:'Open return'}</small>${invoiceOrigin(row.entered_by)}</td>
     <td>${esc(row.counterparty)}</td><td>${row.item?`${esc(row.item)}<small class="cell-sub">${esc(row.sku)}
       ${row.batch?` · Batch ${esc(row.batch)}`:''}</small>`:esc(paymentLabel(row.method,row.bank)||'—')}</td>
     <td>${row.quantity===null?'—':fmt.format(row.quantity)}</td><td class="primary-cell nowrap">${cash(row.amount)}</td>
     <td>${esc(row.recorded_by||'Unavailable')}</td>
-    <td>${btn('View',null,action(sales?'sale-returns':'purchase-returns',row.invoice_id),'small')}</td></tr>`).join('');
+    <td>${row.invoice_id?btn('View',null,action(sales?'sale-returns':'purchase-returns',row.invoice_id),'small'):''}</td></tr>`).join('');
   return `<div class="metrics three">${metric('Total returns',cash(totals.return_value),'receipt','violet',
     `${fmt.format(totals.returns)} ${totals.returns===1?'return note':'return notes'}`)}
     ${metric('Units returned',fmt.format(totals.quantity),'box','blue','Selected return lines')}
@@ -1089,6 +1104,7 @@ function orderForm(productId) {
     <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
     <div class="section-label">Order items</div>${productList(available)}<div id="lines"></div>
     ${btn('Add item','plus',action('add-line'),'small')}
+    ${data.discount_limit?textField('discount','Sale discount (%)',0,`type="number" min="0" max="${data.discount_limit/100}" step="0.01"`):''}
     ${textField('notes','Order notes (optional)','','maxlength="250" placeholder="Add a note for the stockroom"')}
     <div class="order-total">Order total <strong id="line-total">Rs 0</strong></div>`,form=>{
       const lines = readSaleLines(available);
@@ -1106,14 +1122,17 @@ function orderForm(productId) {
 function purchaseForm(productId,draft) {
   const suppliers = data.contacts.filter(c=>c.kind==='supplier');
   if (!suppliers.length || !data.products.length) {
-    modal('Receive stock','A purchase needs a supplier and a product.',`<div class="heading-actions">${!suppliers.length?btn('Add supplier','plus',action('new-supplier')):''}${!data.products.length?btn('Add product','plus',action('new-product')):''}</div>`);
+    modal('Receive stock','A purchase needs a supplier and a product.',`<div class="heading-actions">${!suppliers.length?btn('Add supplier','plus',action('new-supplier')):''}${!data.products.length?btn('Add product','plus','id="purchase-add-product"'):''}</div>`);
+    dialog.querySelector('#purchase-add-product')?.addEventListener('click',()=>productForm(undefined,result=>purchaseForm(result.id)));
     return;
   }
-  modal(draft?'Edit purchase draft':'Receive stock','Stock and supplier balances update when you post the purchase.',`
+  modal(draft?.id?'Edit purchase draft':'Receive stock','Stock and supplier balances update when you post the purchase.',`
     <div class="form-grid"><label>Supplier<select name="supplier_id" aria-label="Supplier" required>${option('','Choose a supplier')}${suppliers.map(c=>option(c.id,c.name,c.id===draft?.supplier_id)).join('')}</select></label>
     ${textField('invoice','Invoice number',draft?.invoice,'required maxlength="250"')}</div>
     <div class="section-label">Received items</div>${productList(data.products)}<div id="lines"></div>
-    ${btn('Add item','plus',action('add-line'),'small')}<div class="order-total">Purchase total <strong id="line-total">Rs 0</strong></div>
+    <div class="heading-actions">${btn('Add item','plus',action('add-line'),'small')}${btn('Add new product','plus','id="purchase-add-product"','small')}</div>
+    <p class="form-help">Enter the purchase cost and bonus quantity in the selected unit or pack. Taxes apply after the discount.</p>
+    <div class="order-total">Purchase total <strong id="line-total">Rs 0</strong></div>
     <label>Supplier payment<select name="payment_status">${option('unpaid','Unpaid',!draft?.paid)}${option('paid','Paid in full',draft?.paid)}</select></label>
     <fieldset id="purchase-method" hidden disabled>${methodField()}</fieldset>`,(form,submitter)=>{
       const lines = readSaleLines(data.products,true);
@@ -1140,6 +1159,31 @@ function purchaseForm(productId,draft) {
     if (draft.bank_id) form.elements.bank_id.value=draft.bank_id;
   }
   configureLines(true,data.products,productId,draft?.lines);
+  function addProduct() {
+    const fields=formData(form);
+    const lines=[...form.querySelectorAll('.line-item')].map(row=>{
+      const input=row.querySelector('.product-picker');
+      const selected=selectedProduct(input,data.products);
+      return {product_id:selected?.id,product_input:input.value,
+        ...Object.fromEntries(['quantity',...purchaseFields].map(key=>[key,row.querySelector(`[name="${key}"]`).value]))};
+    });
+    const snapshot={...draft,...fields,lines,supplier_id:Number(fields.supplier_id),paid:fields.payment_status==='paid'};
+    const resume=()=>purchaseForm(undefined,snapshot);
+    productForm(undefined,result=>{
+      const replacement={product_id:result.id,quantity:1};
+      const empty=lines.findIndex(line=>!line.product_input.trim());
+      if (empty>=0) lines[empty]=replacement;
+      else if (lines.length<100) lines.push(replacement);
+      resume();
+    },resume);
+  }
+  dialog.querySelector('#purchase-add-product').addEventListener('click',addProduct);
+  form.addEventListener('keydown',event=>{
+    if (event.key==='F5') {
+      event.preventDefault();
+      addProduct();
+    }
+  });
   dialog.querySelector('[name="supplier_id"]')?.focus();
 }
 
@@ -1156,27 +1200,65 @@ function readSaleLines(products,purchase=false) {
       return null;
     }
     const line = {product_id:product.id,quantity:row.querySelector('[name="quantity"]').value};
-    if (purchase) for (const key of ['lot','expiry','cost']) line[key]=row.querySelector(`[name="${key}"]`).value;
+    if (purchase) {
+      for (const key of purchaseFields) line[key]=row.querySelector(`[name="${key}"]`).value;
+      if (line.purchase_unit==='pack') line.pack_size=product.pack_size??1;
+    }
     lines.push(line);
   }
   return lines;
 }
 
-function configureLines(purchase,products,productId,draftLines) {
+const purchaseFields=['lot','expiry','cost','purchase_unit','bonus','discount_kind','discount','gst','advance_tax'];
+const purchaseDefaults={purchase_unit:'unit',bonus:0,discount_kind:'amount',discount:0,gst:0,advance_tax:0};
+
+function configureLines(purchase,products,productId,draftLines,openReturn=false) {
   const lines = dialog.querySelector('#lines');
   const entry = `<div class="line-item ${purchase?'purchase-line':''}">
       ${productInput(products)}${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
-      ${purchase?textField('lot','Batch number','','required maxlength="250"')+textField('expiry','Expiry','','type="date" required min="'+data.today+'"')+textField('cost','Unit cost (Rs)','','type="number" min="0" step="0.01" required'):'<div class="line-amount"><small>Amount</small><span>Rs 0</span></div>'}
-      <button type="button" class="icon-btn remove-line" aria-label="Remove item">${icon('close',17)}</button></div>`;
+      ${purchase?textField('lot','Batch number','','required maxlength="250"')+textField('expiry','Expiry','','type="date" required min="'+data.today+'"')+textField('cost','Unit cost (Rs)','','type="number" min="0" step="0.01" required'):
+      openReturn?textField('refund_price','Refund per unit (Rs)','','type="number" min="0.01" step="0.01"'):'<div class="line-amount"><small>Amount</small><span>Rs 0</span></div>'}
+      <button type="button" class="icon-btn remove-line" aria-label="Remove item">${icon('close',17)}</button>
+      ${purchase?`<div class="purchase-terms"><label>Buy by<select name="purchase_unit">${option('unit','Units')}${option('pack','Packs')}</select></label>
+      ${textField('bonus','Bonus quantity',0,'type="number" min="0" step="1"')}
+      <label>Discount type<select name="discount_kind">${option('amount','Flat PKR')}${option('percent','Percent')}</select></label>
+      ${textField('discount','Discount',0,'type="number" min="0" step="0.01"')}
+      ${textField('gst','GST (%)',0,'type="number" min="0" max="100" step="0.01"')}
+      ${textField('advance_tax','Advance tax (%)',0,'type="number" min="0" max="100" step="0.01"')}
+      <small class="cell-sub purchase-line-summary" aria-live="polite"></small></div>`:''}</div>`;
   function update() {
     const rows = [...lines.querySelectorAll('.line-item')];
     let total = 0;
     for (const row of rows) {
       const product = selectedProduct(row.querySelector('.product-picker'),products);
       const count = Number(row.querySelector('[name="quantity"]').value);
-      const price = purchase ? Math.round(Number(row.querySelector('[name="cost"]').value)*100) : product?.price || 0;
-      total += price * count;
-      if (!purchase) row.querySelector('.line-amount span').textContent = cash(price * count);
+      const listPrice=product?.price||0;
+      const discount=purchase||openReturn?0:Number(dialog.querySelector('[name="discount"]')?.value||0);
+      const price = purchase ? Math.round(Number(row.querySelector('[name="cost"]').value)*100) : openReturn?
+        Math.round(Number(row.querySelector('[name="refund_price"]').value)*100) :
+        listPrice-Math.floor((listPrice*Math.round(discount*100)+5000)/10000);
+      const gross=price*count;
+      if (purchase) {
+        const value=key=>row.querySelector(`[name="${key}"]`).value;
+        const discountInput=Number(value('discount'));
+        const percent=(amount,rate)=>{
+          const points=Math.round(Number(rate)*100);
+          return Number.isSafeInteger(amount)&&Number.isSafeInteger(points)?Number((BigInt(amount)*BigInt(points)+5000n)/10000n):0;
+        };
+        const valid=Number.isSafeInteger(gross)&&gross>=0;
+        const discount=valid&&(value('discount_kind')==='percent'?percent(gross,discountInput):Math.round(discountInput*100));
+        const net=valid&&gross-discount;
+        const tax=net>=0?percent(net,value('gst'))+percent(net,value('advance_tax')):0;
+        const multiplier=value('purchase_unit')==='pack'?product?.pack_size??1:1;
+        const units=(count+Number(value('bonus')))*multiplier;
+        const charge=valid&&net>=0?net+tax:0;
+        total+=charge;
+        row.querySelector('.purchase-line-summary').textContent=`${fmt.format(units)} units received · ${cash(charge)}`;
+      } else {
+        total+=gross;
+        const amount=row.querySelector('.line-amount span');
+        if (amount) amount.textContent=cash(gross);
+      }
       row.querySelector('.remove-line').disabled = rows.length===1;
     }
     dialog.querySelector('#line-total').textContent = cash(total);
@@ -1187,8 +1269,8 @@ function configureLines(purchase,products,productId,draftLines) {
     for (const [index,line] of draftLines.entries()) {
       const row=lines.children[index];
       const product=products.find(product=>product.id===line.product_id);
-      if (product) row.querySelector('.product-picker').value=`${product.sku} · ${product.name}`;
-      for (const key of ['quantity','lot','expiry','cost']) row.querySelector(`[name="${key}"]`).value=line[key];
+      row.querySelector('.product-picker').value=product?`${product.sku} · ${product.name}`:line.product_input||'';
+      for (const key of ['quantity',...purchaseFields]) row.querySelector(`[name="${key}"]`).value=line[key]??purchaseDefaults[key]??'';
     }
   }
   const preselected=products.find(product=>product.id===productId);
@@ -1200,6 +1282,8 @@ function configureLines(purchase,products,productId,draftLines) {
     update();
   });
   lines.addEventListener('input',event=>{event.target.setCustomValidity('');update();});
+  lines.addEventListener('change',update);
+  if (!purchase) dialog.querySelector('[name="discount"]')?.addEventListener('input',update);
   lines.addEventListener('keydown',event=>{
     const input = event.target.closest('.product-picker');
     if (!input || event.key!=='Enter') return;
@@ -1220,7 +1304,8 @@ function configureLines(purchase,products,productId,draftLines) {
       return;
     }
     input.value = `${product.sku} · ${product.name}`;
-    if (purchase) {
+    if (purchase || openReturn) {
+      if (openReturn&&!row.querySelector('[name="refund_price"]').value) row.querySelector('[name="refund_price"]').value=product.price/100;
       row.querySelector('[name="quantity"]').focus();
     } else if (lines.childElementCount<100) {
       lines.insertAdjacentHTML('beforeend',entry);
@@ -1246,7 +1331,7 @@ function orderDetails(id) {
   const picking = status==='picking' && canPick();
   const paying = status==='ready' && canPay();
   const printing = ['paid','credit'].includes(status) && (canPay() || canCreateSale());
-  const cancelling = (status==='picking' && canCreateSale()) || (status==='ready' && isAdmin());
+  const cancelling = (status==='picking' && staffRight('cancelled')) || (status==='ready' && isAdmin());
   const activityLabels = {picking:'Created',ready:'Prepared',credit:'Completed on account',paid:'Paid',cancelled:'Cancelled',receipt:'Payment received'};
   const activity = order.activity.length?`<div class="order-activity"><strong>Order activity</strong>
     <ul>${order.activity.map(entry=>`<li>${activityLabels[entry.status]} by ${esc(entry.name)} · ${dateLabel(entry.created)} at ${timeLabel(entry.created)}
@@ -1333,6 +1418,7 @@ function printReceipt(id) {
   const order=data.orders.find(item=>item.id===id&&['paid','credit'].includes(item.status));
   if (!order || (!canPay() && !canCreateSale())) return;
   const payments=[];
+  if (order.discount_rate) payments.push({label:'Sale discount',value:`${order.discount_rate/100}%`});
   if (order.payment==='On account') {
     payments.push({label:'Payment',value:order.due?'On account':'Settled through customer ledger'});
     for (const entry of order.activity.filter(item=>item.status==='receipt')) {
@@ -1363,7 +1449,7 @@ function printPurchase(id) {
   printDocument('invoice',{
     title:'Purchase invoice',reference:purchase.invoice,date:dateTime(purchase.created),
     contactLabel:'Supplier',contact:purchase.supplier,enteredBy:purchase.entered_by,total:purchase.total,returned:purchase.returned,due:purchase.due,payments,
-    items:purchase.lines.map(line=>({name:line.name,batch:line.lot,quantity:line.quantity,rate:line.cost,amount:line.cost*line.quantity}))
+    items:purchase.lines.map(line=>({name:line.name,batch:line.lot,quantity:line.quantity,rate:line.cost,amount:line.line_total??line.cost*line.quantity}))
   });
 }
 
@@ -1436,9 +1522,42 @@ function invoiceReturnForm(kind,invoiceId,reference,items,back) {
     },'Record return',true);
   const form=dialog.querySelector('form');
   form.addEventListener('input',()=>{
-    const total=items.reduce((sum,item,index)=>sum+item.price*Number(form.elements[`return-${index}`].value),0);
+    const total=items.reduce((sum,item,index)=>{
+      const quantity=Number(form.elements[`return-${index}`].value);
+      if (!Number.isSafeInteger(quantity)||quantity<=0) return sum;
+      if (sale) return sum+item.price*quantity;
+      const total=BigInt(item.line_total), units=BigInt(item.quantity), prior=BigInt(item.returned_quantity);
+      return sum+Number((prior+BigInt(quantity))*total/units-prior*total/units);
+    },0);
     form.querySelector('#return-total').textContent=cash(total);
   });
+}
+
+function openSaleReturns() {
+  modal('Open cash returns','Review refunds recorded without an original invoice.',`
+    <div class="inner-table">${table(['Reference','Customer','Recorded by','Date','Refund'],(data.open_sale_returns||[]).map(row=>
+      `<tr><td>OSR-${String(row.id).padStart(4,'0')}<small class="cell-sub">${esc(row.reason)}</small></td><td>${esc(row.customer)}</td>
+      <td>${esc(row.staff_name||'Unavailable')}</td><td>${dateTime(row.created)}</td><td>${cash(row.total)}</td></tr>`).join(''),
+      'No open cash returns recorded yet.')}</div>${btn('New open cash return','plus',action('new-open-return'),'primary')}`,null,'',true);
+}
+
+function openSaleReturnForm() {
+  const customers=data.contacts.filter(contact=>contact.kind==='customer');
+  const products=data.products;
+  const request_key=crypto.randomUUID();
+  modal('Open cash return','Record a cash refund when the original invoice cannot be found.',`
+    <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
+    ${textField('reason','Reason for refund','','required maxlength="250"')}
+    ${productList(products)}<div id="lines"></div>${btn('Add item','plus',action('add-line'),'small')}
+    <p class="form-help">Returned items stay out of saleable stock until their batch is verified and adjusted in Inventory.</p>
+    <div class="order-total">Refund total <strong id="line-total">Rs 0</strong></div>`,form=>{
+      const rows=[...form.querySelectorAll('.line-item')].filter(row=>row.querySelector('.product-picker').value.trim());
+      const lines=readSaleLines(products);
+      if (!lines) return;
+      for (const [index,line] of lines.entries()) line.price=rows[index].querySelector('[name="refund_price"]').value;
+      submit('open-sale-returns',{...formData(form),lines,request_key},'Open cash return recorded.',openSaleReturns);
+    },'Record cash refund',true);
+  configureLines(false,products,undefined,undefined,true);
 }
 
 function invoiceRefundForm(kind,invoiceId,reference,refund,back) {
@@ -1458,7 +1577,7 @@ function printReturnNote(kind,id,reference,note) {
   printDocument('invoice',{title:sale?'Sales return note':'Purchase return note',reference:note.reference,
     originalInvoice:reference,date:dateTime(note.created),contactLabel:sale?'Customer':'Supplier',
     contact:sale?document.customer:document.supplier,enteredBy:note.staff_name,reason:note.reason,total:note.total,
-    items:note.lines.map(line=>({name:line.name,batch:line.lot,quantity:line.quantity,rate:line.price,amount:line.price*line.quantity}))});
+    items:note.lines.map(line=>({name:line.name,batch:line.lot,quantity:line.quantity,rate:line.price,amount:line.amount??line.price*line.quantity}))});
 }
 
 function inventoryCategories() {
@@ -1476,7 +1595,7 @@ function addInventoryCategory() {
     form=>submit('inventory-categories',formData(form),'Category added.',inventoryCategories),'Create category');
 }
 
-function productForm(id) {
+function productForm(id,afterSave,onBack) {
   const item = data.products.find(p=>p.id===id);
   modal(item?'Edit product':'Add product','Set product details, selling price and reorder level.',`
     <div class="form-grid">${textField('name','Product name',item?.name,'required maxlength="250"')}
@@ -1484,12 +1603,21 @@ function productForm(id) {
     ${textField('category','Category',item?.category,'required maxlength="250" list="inventory-category-options"')}
     <datalist id="inventory-category-options">${data.inventory_categories.map(category=>option(category.name,category.name)).join('')}</datalist>
     ${textField('unit','Selling unit',item?.unit,'required maxlength="250" placeholder="e.g. Strip"')}
+    ${textField('pack_size','Selling units per pack',item?.pack_size??1,'required type="number" min="1" max="10000000" step="1"')}
+    ${textField('manufacturer','Manufacturer',item?.manufacturer,'maxlength="250"')}
     ${textField('price','Sale price (Rs)',item?item.price/100:'','required type="number" min="0" step="0.01"')}
     ${textField('reorder','Reorder level',item?.reorder??10,'required type="number" min="0"')}</div>`,
     form=>submit('products',{...formData(form),id},item?'Product updated.':'Product added.',result=>{
+      if (afterSave) { afterSave(result);return; }
       navigate('inventory');
       if (!item && !form.elements.sku.value.trim()) productDetails(result.id);
-    }));
+    }),afterSave?'Save & return':'Save');
+  if (onBack) {
+    for (const button of dialog.querySelectorAll('[data-action="close"]')) {
+      delete button.dataset.action;
+      button.addEventListener('click',onBack);
+    }
+  }
 }
 
 function bulkProducts() {
@@ -1647,7 +1775,12 @@ function purchaseDetails(id) {
     ${purchase.activity.map(entry=>`<li>${esc(entry.action)} by ${esc(entry.staff_name)} · ${dateLabel(entry.created)} at ${timeLabel(entry.created)}${entry.details?` · ${esc(entry.details)}`:''}</li>`).join('')}</ul></div>`:'';
   modal(esc(purchase.invoice),`${esc(purchase.supplier)} · ${dateLabel(purchase.created)}`,`${invoiceOrigin(purchase.entered_by)}
     <div class="inner-table">${table(['Product','Batch','Expiry','Quantity','Cost'],
-    purchase.lines.map(l=>`<tr><td class="primary-cell">${esc(l.name)}</td><td>${esc(l.lot)}</td><td>${dateLabel(l.expiry)}</td><td>${l.quantity}</td><td>${cash(l.cost*l.quantity)}</td></tr>`).join(''))}</div>
+    purchase.lines.map(l=>{
+      const terms=l.purchase_terms;
+      return `<tr><td class="primary-cell">${esc(l.name)}${terms?`<small class="cell-sub">${terms.quantity} purchased · ${terms.bonus} bonus · ${terms.pack_size} per ${esc(terms.purchase_unit)}</small>`:''}</td>
+      <td>${esc(l.lot)}</td><td>${dateLabel(l.expiry)}</td><td>${l.quantity}</td><td>${cash(l.line_total??l.cost*l.quantity)}
+      ${terms&&(terms.gst_amount||terms.advance_amount||terms.discount_amount)?`<small class="cell-sub">Discount ${cash(terms.discount_amount)} · GST ${cash(terms.gst_amount)} · Advance tax ${cash(terms.advance_amount)}</small>`:''}</td></tr>`;
+    }).join(''))}</div>
     <div class="order-total">Total <strong>${cash(purchase.total)}</strong></div>
     <div class="detail-status">${purchaseStatus(purchase)}<span>${cash(purchase.amount_paid)} paid · ${cash(purchase.due)} due</span></div>
     ${purchase.returned?`<p class="detail-note">Returned ${cash(purchase.returned)} · Net invoice ${cash(purchase.net_total)}</p>`:''}
@@ -1664,7 +1797,9 @@ function contactForm(kind,id) {
   modal((contact?'Edit ':'Add ')+kind,`Save the contact details for this ${kind}.`,
     textField('name','Name',contact?.name,'required maxlength="250"')+
     textField('phone','Phone (optional)',contact?.phone,'type="tel" maxlength="250"')+
-    textField('address','Address (optional)',contact?.address,'maxlength="250"'),
+    textField('address','Address (optional)',contact?.address,'maxlength="250"')+
+    (kind==='supplier'?textField('contact_person','Contact person',contact?.contact_person,'maxlength="250"')+
+      textField('alias','Short name',contact?.alias,'maxlength="250"'):''),
     form=>submit('contacts',{...formData(form),kind,id},`${kind==='customer'?'Customer':'Supplier'} saved.`,()=>navigate(kind+'s')));
 }
 
@@ -1919,6 +2054,7 @@ function userForm(id) {
     <div class="form-grid">${textField('name','Full name',user?.name,'required maxlength="80"')}
     ${textField('username','Username',user?.username,'required minlength="3" maxlength="32" autocomplete="off" autocapitalize="none" '+(own?'readonly':''))}
     <label>Role<select name="role" ${own?'disabled':''}>${Object.entries(data.roles).map(([key,label])=>option(key,label,key===(user?.role||'sales'))).join('')}</select></label>
+    ${own?'':'<label>Staff group<select name="group_id"></select></label>'}
     ${user?`<label>Account status<select name="active" ${own?'disabled':''}>${option('yes','Active',user.active)}${option('no','Inactive',!user.active)}</select></label>`:''}</div>
     ${own?'':textField('password',user?'New password (optional)':'Password','','type="password" minlength="10" maxlength="128" autocomplete="new-password" '+(user?'':'required'))}
     <small class="form-help">${own?'Use My account to change your password.':user?'Leave the password blank to keep the current one.':'Use at least 10 characters. Share the password privately with the staff member.'}</small>`,form=>{
@@ -1926,6 +2062,46 @@ function userForm(id) {
       submit('users',{...fields,id,role:own?user.role:fields.role,active:own || fields.active!=='no'},
         user?'Staff account updated.':'Staff account added.');
     });
+  if (!own) {
+    const form=dialog.querySelector('form');
+    const groups=form.elements.group_id;
+    function updateGroupOptions(selected) {
+      groups.innerHTML=option('','Default role permissions')+(data.staff_groups||[])
+        .filter(group=>group.role===form.elements.role.value)
+        .map(group=>option(group.id,group.name,group.id===selected)).join('');
+    }
+    updateGroupOptions(user?.group_id);
+    form.elements.role.addEventListener('change',()=>updateGroupOptions(null));
+  }
+}
+
+function staffGroupForm(id) {
+  const group=data.staff_groups.find(item=>item.id===id);
+  modal(group?'Edit staff group':'Add staff group','Choose which actions this group can use within its base role.',`
+    ${textField('name','Group name',group?.name,'required maxlength="250"')}
+    <label>Base role<select name="role" ${group?'disabled':''}>${Object.keys(data.group_rights)
+      .map(role=>option(role,data.roles[role],role===group?.role)).join('')}</select></label>
+    <div id="group-actions"></div>${textField('discount_limit','Maximum sale discount (%)',(group?.discount_limit??0)/100,
+      'type="number" min="0" max="100" step="0.01"')}`,form=>{
+      const fields=formData(form);
+      const rights=new FormData(form).getAll('rights');
+      submit('staff-groups',{...fields,id,role:group?.role||fields.role,rights},'Staff group saved.');
+    });
+  const form=dialog.querySelector('form');
+  function updatePermissions() {
+    const choices=data.group_rights[form.elements.role.value];
+    form.querySelector('#group-actions').innerHTML=Object.entries(choices).map(([key,label])=>
+      `<label class="return-restock"><input type="checkbox" name="rights" value="${esc(key)}" ${(!group||group.rights.includes(key))?'checked':''}> ${esc(label)}</label>`).join('');
+    function updateDiscountField() {
+      const enabled=!!form.querySelector('[value="orders"]:checked');
+      form.elements.discount_limit.disabled=!enabled;
+      form.elements.discount_limit.closest('label').hidden=!enabled;
+    }
+    form.querySelector('#group-actions').onchange=updateDiscountField;
+    updateDiscountField();
+  }
+  form.elements.role.addEventListener('change',updatePermissions);
+  updatePermissions();
 }
 
 function accountDialog() {
@@ -1953,8 +2129,59 @@ async function fetchPharmacyProfile() {
 }
 
 function pharmacySettings() {
-  return heading('Pharmacy settings','Set the pharmacy details shown on invoices and ledgers.')+
-    '<section class="panel" id="pharmacy-profile" aria-live="polite"><p class="empty">Loading pharmacy details…</p></section>';
+  return heading('Pharmacy settings','Manage printing, inventory alerts, and backups.')+
+    `<section class="panel" id="pharmacy-profile" aria-live="polite"><p class="empty">Loading pharmacy details…</p></section>
+    <section class="panel"><div class="list-toolbar"><div><h2>Expiry alerts</h2><p class="form-help">Warn ${data.expiry_alert_days??60} days before expiry.</p></div>
+    ${btn('Edit alerts','edit',action('expiry-alert-settings'))}</div></section>
+    <section class="panel"><div class="list-toolbar"><div><h2>Pharmacy data backup</h2><p class="form-help">${data.last_backup?
+      `Last exported ${dateTime(data.last_backup)}.`:'Export a copy of your pharmacy records as part of closing.'}</p></div>
+    <a class="btn secondary" href="/api/pharmacy-backup" download>Download backup</a></div></section>`;
+}
+
+function expiryAlertSettings() {
+  modal('Expiry alerts','Set when stocked batches appear under Expiring soon.',
+    textField('expiry_alert_days','Days before expiry',data.expiry_alert_days??60,'type="number" min="1" max="730" required'),
+    form=>submit('inventory-preferences',formData(form),'Expiry alerts updated.'));
+}
+
+function voucherTemplateList() {
+  modal('Voucher templates','Choose accounts and staff groups for recurring cash payments or receipts.',`
+    <div class="inner-table">${table(['Template','Account','Staff group',''],(data.voucher_templates||[]).map(v=>`<tr>
+      <td>${esc(v.name)}</td><td>${esc(v.account_name)}</td><td>${esc(data.staff_groups.find(group=>group.id===v.group_id)?.name||'Administrators')}</td>
+      <td>${btn('Edit','edit',action('edit-voucher-template',v.id),'small')}</td></tr>`).join(''),'No voucher templates yet.')}</div>
+    ${btn('Add voucher template','plus',action('new-voucher-template'),'primary')}`);
+}
+
+function voucherTemplateForm(id) {
+  const item=(data.voucher_templates||[]).find(v=>v.id===id);
+  modal(item?'Edit voucher template':'Add voucher template','Posting uses the selected finance account and the cash drawer.',`
+    ${textField('name','Template name',item?.name,'required maxlength="250"')}
+    <label>Account<select name="account_id" required>${option('','Choose an account')}
+      ${data.finance_accounts.map(account=>option(account.id,account.name+' · '+financeHeads[account.kind],account.id===item?.account_id)).join('')}</select></label>
+    <label id="voucher-direction">Equity movement<select name="direction">${option('contribution','Contribution',item?.direction==='contribution')}
+      ${option('withdrawal','Withdrawal',item?.direction==='withdrawal')}</select></label>
+    <label>Staff group<select name="group_id">${option('','Administrators only')}
+      ${data.staff_groups.map(group=>option(group.id,group.name,group.id===item?.group_id)).join('')}</select></label>`,
+    form=>submit('voucher-templates',{...formData(form),id},'Voucher template saved.',voucherTemplateList));
+  const form=dialog.querySelector('form');
+  function updateDirections() {
+    const equity=data.finance_accounts.some(a=>a.id===Number(form.elements.account_id.value)&&a.kind==='equity');
+    form.querySelector('#voucher-direction').hidden=!equity;
+    form.elements.direction.disabled=!equity;
+  }
+  form.elements.account_id.addEventListener('change',updateDirections);
+  updateDirections();
+}
+
+function voucherForm() {
+  const templates=data.voucher_templates||[];
+  if (!templates.length) return;
+  const request_key=crypto.randomUUID();
+  modal('Post cash voucher','Record a payment or receipt using an approved template.',`
+    <label>Voucher<select name="voucher_id" required>${templates.map(v=>option(v.id,v.name)).join('')}</select></label>
+    ${textField('description','Description','','required maxlength="250"')}
+    ${textField('amount','Amount (Rs)','','required type="number" min="0.01" step="0.01"')}`,
+    form=>submit('vouchers',{...formData(form),request_key},'Cash voucher posted.'),'Post voucher');
 }
 
 function printBranding(profile) {
@@ -2124,6 +2351,10 @@ function editPharmacyProfile() {
 }
 
 const actions = {
+  'open-sale-returns':openSaleReturns,'new-open-return':openSaleReturnForm,
+  'new-staff-group':staffGroupForm,'edit-staff-group':staffGroupForm,
+  'voucher-templates':voucherTemplateList,'new-voucher-template':voucherTemplateForm,'edit-voucher-template':voucherTemplateForm,'post-voucher':voucherForm,
+  'expiry-alert-settings':expiryAlertSettings,
   'new-sale':orderForm,'new-purchase':purchaseForm,'order':orderDetails,'print-order':printReceipt,'print-purchase':printPurchase,
   'edit-purchase-draft':id=>{
     const draft=data.purchase_drafts?.find(item=>item.id===id);
