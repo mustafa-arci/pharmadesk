@@ -88,6 +88,7 @@ let filter = '';
 let salesTab = 'active';
 let inventoryTab = 'all';
 let inventoryCategory = '';
+let inventoryView = 'batches';
 let financeTab = 'all';
 let chartPeriod = 7;
 let queueTab = '';
@@ -108,7 +109,7 @@ const isAdmin = () => data?.user.role==='admin';
 // Plan modules: the server enforces them; here unavailable buttons and report tabs are hidden.
 const REPORT_NEEDS = {sales:['reports'],inventory:['reports'],purchases:['reports','purchases'],
   'sales-returns':['reports','returns'],'purchase-returns':['reports','purchases','returns'],'profit-loss':['profit_loss']};
-const ACTION_NEEDS = {'new-purchase':['purchases'],'receive-item':['purchases'],'go-purchases':['purchases'],'new-supplier':['purchases'],
+const ACTION_NEEDS = {'new-purchase':['purchases'],'edit-purchase-draft':['purchases'],'receive-item':['purchases'],'go-purchases':['purchases'],'new-supplier':['purchases'],
   'purchase-returns':['returns'],'sale-returns':['returns'],'new-expense':['finance'],'new-income':['finance'],'new-capital':['finance'],
   'go-finance':['finance'],'finance-accounts':['finance'],'new-finance-account':['finance'],'add-bank':['finance'],
   'cash-opening':['finance'],'fund-transfer':['finance'],'bulk-products':['import'],'print-labels':['barcodes'],
@@ -314,10 +315,10 @@ async function submit(path, payload, message, after) {
   if (requestInProgress) return;
   requestInProgress = true;
   const form = dialog.querySelector('form');
-  const button = form?.querySelector('[type="submit"]');
+  const buttons = form?.querySelectorAll('[type="submit"]') || [];
   const error = dialog.querySelector('.form-error');
   if (error) error.textContent = '';
-  if (button) button.disabled = true;
+  for (const button of buttons) button.disabled = true;
   try {
     const result = await post(path,payload);
     dialog.close();
@@ -334,7 +335,7 @@ async function submit(path, payload, message, after) {
     else toast(problem.message);
   } finally {
     requestInProgress = false;
-    if (button) button.disabled = false;
+    for (const button of buttons) button.disabled = false;
   }
 }
 
@@ -624,9 +625,10 @@ function salesPage() {
 function inventoryPage() {
   const categories = data.inventory_categories.map(category=>[category.name.toLowerCase(),category.name]);
   const expiringUntil=shiftDay(data.today,60);
-  const expiryMatches=new Set(data.batches.filter(batch=>batch.quantity>0&&(
+  const matchesExpiry=batch=>batch.quantity>0&&(
     inventoryTab==='expiry'&&batch.expiry>=data.today&&batch.expiry<=expiringUntil ||
-    inventoryTab==='expired'&&batch.expiry<data.today)).map(batch=>batch.product_id));
+    inventoryTab==='expired'&&batch.expiry<data.today);
+  const expiryMatches=new Set(data.batches.filter(matchesExpiry).map(batch=>batch.product_id));
   const products = data.products.filter(p=>(!inventoryCategory||p.category.toLowerCase()===inventoryCategory)&&matches(p.name,p.sku,p.category)&&(
     inventoryTab==='all'||(inventoryTab==='low'&&p.available<=p.reorder)||
     expiryMatches.has(p.id)));
@@ -647,15 +649,55 @@ function inventoryPage() {
     <td>${p.expiry?dateLabel(p.expiry):'—'}</td>${isAdmin()?`<td class="primary-cell nowrap">${cash(p.price)}</td>`:''}
     <td class="right">${btn('Batches',null,action('product-details',p.id),'small')}</td></tr>`).join('')}`;
   }).join('');
+  const batchView=inventoryView==='batches';
+  const batchList=batchView?inventoryBatchTable(categories,matchesExpiry):'';
   return heading('Inventory','Track stock levels, batch numbers and medicine expiry dates.',isAdmin()?tools:'')+
-    `<section class="panel"><div class="list-toolbar">${tabs(inventoryTab,[['all','All products'],['low','Low stock'],['expiry','Expiring soon'],['expired','Expired']], 'inventory')}
+    `<section class="panel"><div class="list-toolbar">${tabs(inventoryView,[['batches','By batch'],['products','By product']],'inventory-view')}
+    ${tabs(inventoryTab,[['all',batchView?'All batches':'All products'],['low','Low stock'],['expiry','Expiring soon'],['expired','Expired']], 'inventory')}
     <div class="heading-actions"><label class="select-wrap"><span class="sr-only">Inventory category</span><select id="inventory-category" aria-label="Inventory category">
     ${option('','All categories',!inventoryCategory)}${categories.map(([key,name])=>option(key,name,key===inventoryCategory)).join('')}</select></label>
-    ${searchBox('Search products or SKU…')}</div></div>${table(headers,rows,'No products in this view.')}</section>`;
+    ${searchBox(batchView?'Search product, SKU or batch…':'Search products or SKU…')}</div></div>${batchView?batchList:table(headers,rows,'No products in this view.')}</section>`;
+}
+
+function inventoryBatchTable(categories,matchesExpiry) {
+  const products=new Map(data.products.map(product=>[product.id,product]));
+  const groups=new Map();
+  for (const batch of data.batches) {
+    const product=products.get(batch.product_id);
+    if (!product) continue;
+    const category=product.category.toLowerCase();
+    if (inventoryCategory&&category!==inventoryCategory) continue;
+    if (!matches(product.name,product.sku,product.category,batch.lot)) continue;
+    if (inventoryTab==='low'&&product.available>product.reorder) continue;
+    if ((inventoryTab==='expiry'||inventoryTab==='expired')&&!matchesExpiry(batch)) continue;
+    if (!groups.has(category)) groups.set(category,[]);
+    groups.get(category).push({batch,product});
+  }
+  const manage=isAdmin();
+  const headers=['Product','Batch','Expiry','In stock','Reserved','Available',...(manage?['Unit cost']:[]),''];
+  const rows=categories.filter(([key])=>groups.has(key)).map(([key,name])=>{
+    const items=groups.get(key);
+    return `<tr class="inventory-group"><th scope="row" colspan="${headers.length}">${esc(name)} <span>${items.length} ${items.length===1?'batch':'batches'}</span></th></tr>`+
+      items.map(({batch,product})=>{
+        const expired=batch.expiry<data.today;
+        const available=expired?0:Math.max(0,batch.quantity-batch.reserved);
+        return `<tr><td><strong class="primary-cell">${esc(product.name)}</strong><small class="cell-sub">${esc(product.sku)} · ${esc(product.unit)}</small></td>
+          <td class="primary-cell">${esc(batch.lot)}</td><td>${dateLabel(batch.expiry)}${expired?'<small class="cell-sub">Expired</small>':''}</td>
+          <td>${fmt.format(batch.quantity)}</td><td>${fmt.format(batch.reserved)}</td><td>${fmt.format(available)}</td>
+          ${manage?`<td class="nowrap">${cash(batch.cost)}</td>`:''}<td class="right">${btn('Product',null,action('product-details',product.id),'small')}
+          ${manage?btn('Adjust',null,action('adjust',batch.id),'small'):''}</td></tr>`;
+      }).join('');
+  }).join('');
+  return table(headers,rows,'No batches in this view.');
 }
 
 function purchasesPage() {
-  return heading('Purchases','Receive supplier stock and review purchase invoices.',btn('Receive stock','plus',action('new-purchase'),'primary'))+
+  const drafts=(data.purchase_drafts||[]).filter(draft=>matches(draft.invoice,draft.supplier));
+  const draftPanel=drafts.length?`<section class="panel"><div class="list-toolbar"><h2>Purchase drafts</h2></div>
+    ${table(['Invoice','Supplier','Updated','Total',''],drafts.map(draft=>`<tr><td class="primary-cell">${esc(draft.invoice)}</td>
+    <td>${esc(draft.supplier)}</td><td>${dateTime(draft.updated)}</td><td class="nowrap">${cash(draft.total)}</td>
+    <td class="right">${btn('Edit draft','edit',action('edit-purchase-draft',draft.id),'small')}</td></tr>`).join(''))}</section>`:'';
+  return heading('Purchases','Receive supplier stock and review purchase invoices.',btn('Receive stock','plus',action('new-purchase'),'primary'))+draftPanel+
     `<section class="panel"><div class="list-toolbar"><h2>Purchase history</h2>${searchBox('Search supplier or invoice…')}</div>
     ${table(['Invoice','Supplier','Received','Units','Payment','Total','Balance due',''],data.purchases.filter(p=>matches(p.invoice,p.supplier,p.entered_by)).map(p=>`<tr><td class="primary-cell">${esc(p.invoice)}${invoiceOrigin(p.entered_by)}</td>
     <td>${esc(p.supplier)}</td><td>${dateLabel(p.created)}</td><td>${p.lines.reduce((n,l)=>n+l.quantity,0)}</td><td>${purchaseStatus(p)}</td>
@@ -1023,7 +1065,7 @@ function modal(title, description, body, onSubmit, submitLabel='Save', wide=fals
   });
   dialog.querySelector('form').addEventListener('submit',event=>{
     event.preventDefault();
-    onSubmit?.(event.currentTarget);
+    onSubmit?.(event.currentTarget,event.submitter);
   });
 }
 
@@ -1061,30 +1103,43 @@ function orderForm(productId) {
   dialog.querySelector('.product-picker')?.focus();
 }
 
-function purchaseForm(productId) {
+function purchaseForm(productId,draft) {
   const suppliers = data.contacts.filter(c=>c.kind==='supplier');
   if (!suppliers.length || !data.products.length) {
     modal('Receive stock','A purchase needs a supplier and a product.',`<div class="heading-actions">${!suppliers.length?btn('Add supplier','plus',action('new-supplier')):''}${!data.products.length?btn('Add product','plus',action('new-product')):''}</div>`);
     return;
   }
-  modal('Receive stock','Enter the supplier invoice and the batches you received.',`
-    <div class="form-grid"><label>Supplier<select name="supplier_id" aria-label="Supplier" required>${option('','Choose a supplier')}${suppliers.map(c=>option(c.id,c.name)).join('')}</select></label>
-    ${textField('invoice','Invoice number','','required maxlength="250"')}</div>
+  modal(draft?'Edit purchase draft':'Receive stock','Stock and supplier balances update when you post the purchase.',`
+    <div class="form-grid"><label>Supplier<select name="supplier_id" aria-label="Supplier" required>${option('','Choose a supplier')}${suppliers.map(c=>option(c.id,c.name,c.id===draft?.supplier_id)).join('')}</select></label>
+    ${textField('invoice','Invoice number',draft?.invoice,'required maxlength="250"')}</div>
     <div class="section-label">Received items</div>${productList(data.products)}<div id="lines"></div>
     ${btn('Add item','plus',action('add-line'),'small')}<div class="order-total">Purchase total <strong id="line-total">Rs 0</strong></div>
-    <label>Supplier payment<select name="payment_status"><option value="unpaid">Unpaid</option><option value="paid">Paid in full</option></select></label>
-    <fieldset id="purchase-method" hidden disabled>${methodField()}</fieldset>`,form=>{
+    <label>Supplier payment<select name="payment_status">${option('unpaid','Unpaid',!draft?.paid)}${option('paid','Paid in full',draft?.paid)}</select></label>
+    <fieldset id="purchase-method" hidden disabled>${methodField()}</fieldset>`,(form,submitter)=>{
       const lines = readSaleLines(data.products,true);
       if (!lines) return;
       const fields = formData(form);
-      submit('purchases',{...fields,paid:fields.payment_status==='paid',lines},'Purchase recorded and stock updated.',()=>navigate('purchases'));
-    },'Record purchase',true);
-  const paymentStatus=dialog.querySelector('[name="payment_status"]');
-  paymentStatus.addEventListener('change',()=>{
-    const fieldset=dialog.querySelector('#purchase-method');
+      const saveDraft=submitter?.value==='draft';
+      const version=draft?{draft_id:draft.id,revision:draft.revision}:{};
+      submit(saveDraft?'purchase-drafts':'purchases',{...fields,...version,paid:fields.payment_status==='paid',lines},
+        saveDraft?'Purchase draft saved.':'Purchase posted and stock updated.',()=>navigate('purchases'));
+    },'Post purchase',true);
+  const form=dialog.querySelector('form');
+  const postButton=form.querySelector('[type="submit"]');
+  postButton.insertAdjacentHTML('beforebegin','<button type="submit" class="btn" id="save-purchase-draft" value="draft">Save draft</button>');
+  const paymentStatus=form.elements.payment_status;
+  const fieldset=form.querySelector('#purchase-method');
+  function showPaymentFields() {
     fieldset.hidden=fieldset.disabled=paymentStatus.value!=='paid';
-  });
-  configureLines(true,data.products,productId);
+  }
+  paymentStatus.addEventListener('change',showPaymentFields);
+  showPaymentFields();
+  if (draft?.method && Array.from(form.elements.method.options).some(option=>option.value===draft.method)) {
+    form.elements.method.value=draft.method;
+    form.elements.method.dispatchEvent(new Event('change'));
+    if (draft.bank_id) form.elements.bank_id.value=draft.bank_id;
+  }
+  configureLines(true,data.products,productId,draft?.lines);
   dialog.querySelector('[name="supplier_id"]')?.focus();
 }
 
@@ -1107,7 +1162,7 @@ function readSaleLines(products,purchase=false) {
   return lines;
 }
 
-function configureLines(purchase,products,productId) {
+function configureLines(purchase,products,productId,draftLines) {
   const lines = dialog.querySelector('#lines');
   const entry = `<div class="line-item ${purchase?'purchase-line':''}">
       ${productInput(products)}${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
@@ -1127,6 +1182,15 @@ function configureLines(purchase,products,productId) {
     dialog.querySelector('#line-total').textContent = cash(total);
   }
   lines.innerHTML = entry;
+  if (draftLines?.length) {
+    lines.innerHTML=entry.repeat(draftLines.length);
+    for (const [index,line] of draftLines.entries()) {
+      const row=lines.children[index];
+      const product=products.find(product=>product.id===line.product_id);
+      if (product) row.querySelector('.product-picker').value=`${product.sku} · ${product.name}`;
+      for (const key of ['quantity','lot','expiry','cost']) row.querySelector(`[name="${key}"]`).value=line[key];
+    }
+  }
   const preselected=products.find(product=>product.id===productId);
   if (preselected) lines.querySelector('.product-picker').value=`${preselected.sku} · ${preselected.name}`;
   dialog.querySelector('[data-action="add-line"]').addEventListener('click',()=>{
@@ -1210,8 +1274,10 @@ function orderDetails(id) {
 
 function pickingBatches(order) {
   const rows = order.lines.map(line=>{
-    const lots = order.batches.filter(b=>b.product_id===line.product_id).map(b=>`${esc(b.lot)} × ${b.quantity}`);
-    return `<li><strong>${esc(line.name)}</strong> ${lots.join(' · ') || 'No unexpired batch available'}</li>`;
+    const lots = order.batches.filter(b=>b.product_id===line.product_id).map(b=>
+      `${esc(b.lot)} × ${b.quantity} (expires ${dateLabel(b.expiry)})`);
+    const missing=order.completed_at?'Batch details unavailable':'No batch reserved';
+    return `<li><strong>${esc(line.name)}</strong> ${lots.join(' · ') || missing}</li>`;
   }).join('');
   return `<div class="pick-list"><strong>${order.completed_at?'Dispensed batches':'Reserved batches'}</strong><ul>${rows}</ul></div>`;
 }
@@ -1281,7 +1347,8 @@ function printReceipt(id) {
   printDocument('invoice',{
     title:'Sales invoice',reference:orderNo(order.id),date:dateTime(order.completed_at || order.created),
     contactLabel:'Customer',contact:order.customer,enteredBy:order.entered_by,total:order.total,returned:order.returned,due:order.due,payments,
-    items:order.lines.map(line=>({name:line.name,quantity:line.quantity,rate:line.price,amount:line.price*line.quantity}))
+    items:order.lines.map(line=>({name:line.name,quantity:line.quantity,rate:line.price,amount:line.price*line.quantity,
+      batch:order.batches.filter(batch=>batch.product_id===line.product_id).map(batch=>`${batch.lot} × ${batch.quantity}`).join(' · ')}))
   });
 }
 
@@ -2058,6 +2125,10 @@ function editPharmacyProfile() {
 
 const actions = {
   'new-sale':orderForm,'new-purchase':purchaseForm,'order':orderDetails,'print-order':printReceipt,'print-purchase':printPurchase,
+  'edit-purchase-draft':id=>{
+    const draft=data.purchase_drafts?.find(item=>item.id===id);
+    if (draft) purchaseForm(undefined,draft);
+  },
   'new-product':()=>productForm(),'bulk-products':bulkProducts,'edit-product':productForm,'product-details':productDetails,'print-labels':labelDialog,'adjust':adjustmentForm,
   'inventory-categories':inventoryCategories,'new-inventory-category':addInventoryCategory,
   'purchase':purchaseDetails,'new-customer':()=>contactForm('customer'),'new-supplier':()=>contactForm('supplier'),
@@ -2108,6 +2179,7 @@ document.addEventListener('click',event=>{
   if (tab) {
     if (tab.dataset.tab==='sales') salesTab=tab.dataset.value;
     if (tab.dataset.tab==='inventory') inventoryTab=tab.dataset.value;
+    if (tab.dataset.tab==='inventory-view') inventoryView=tab.dataset.value;
     if (tab.dataset.tab==='finance') financeTab=tab.dataset.value;
     if (tab.dataset.tab==='queue') queueTab=tab.dataset.value;
     if (tab.dataset.tab==='stock-alerts') stockAlertsTab=tab.dataset.value;
@@ -2135,7 +2207,13 @@ document.addEventListener('input',event=>{
   }
 });
 document.addEventListener('keydown',event=>{
-  if ((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'&&data&&!dialog.open) {
+  if (!(event.ctrlKey||event.metaKey)) return;
+  const key=event.key.toLowerCase();
+  const draftButton=dialog.open&&dialog.querySelector('#save-purchase-draft');
+  if (key==='s'&&draftButton) {
+    event.preventDefault();
+    if (!requestInProgress) draftButton.form.requestSubmit(draftButton);
+  } else if (key==='k'&&data&&!dialog.open) {
     event.preventDefault();
     quickFind();
   }

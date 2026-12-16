@@ -34,7 +34,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_1"
+SCHEMA_VERSION = "postgres_schema_2"
 
 
 def connect(schema):
@@ -65,6 +65,10 @@ def build_schema(db):
     """Create or upgrade the pharmacy tables in the connection's current schema (inside its transaction)."""
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
+        return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_1'").fetchone():
+        create_purchase_drafts(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY);
@@ -103,6 +107,7 @@ def build_schema(db):
         id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL REFERENCES batches(id),
         change INTEGER NOT NULL, reason TEXT NOT NULL, created TEXT NOT NULL);
     """)
+    create_purchase_drafts(db)
     accounts.initialize(db)
     finance.create_tables(db)
     treasury.create_tables(db)
@@ -140,6 +145,13 @@ def build_schema(db):
         db.execute("INSERT INTO settings VALUES ('inventory_categories')")
     database.reset_identity_sequences(db)
     db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+
+
+def create_purchase_drafts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS purchase_drafts(
+        id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES contacts(id),
+        invoice TEXT NOT NULL, payload TEXT NOT NULL, total INTEGER NOT NULL,
+        updated TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, UNIQUE(supplier_id,invoice))""")
 
 
 def seed(db):
@@ -244,7 +256,10 @@ def state(db):
         purchase["lines"] = received[purchase["id"]]
     return dict(today=today(), products=products, orders=orders, purchases=purchases,
                 contacts=records(db,"SELECT * FROM contacts ORDER BY name"),
-                batches=records(db,"SELECT * FROM batches ORDER BY expiry,id"),
+                batches=records(db,"""SELECT b.*, COALESCE(r.quantity,0) reserved FROM batches b
+                    LEFT JOIN (SELECT a.batch_id,SUM(a.quantity) quantity FROM order_batches a
+                               JOIN orders o ON o.id=a.order_id WHERE o.status IN ('picking','ready')
+                               GROUP BY a.batch_id) r ON r.batch_id=b.id ORDER BY b.expiry,b.id"""),
                 ledger=records(db,"""SELECT l.*, a.name account,b.name bank,i.entered_by
                                   FROM ledger l JOIN finance_accounts a ON a.id=l.account_id
                                   LEFT JOIN cash_accounts b ON b.id=l.cash_account_id AND b.kind='bank'
@@ -257,7 +272,7 @@ def state(db):
                                   ORDER BY l.created DESC,l.id DESC"""))
 
 
-def staff_state(db, user):
+def staff_state(db, user, modules):
     role = user["role"]
     result = state(db)
     result["user"] = user
@@ -268,6 +283,11 @@ def staff_state(db, user):
     result["inventory_categories"] = records(db,"SELECT id,name FROM inventory_categories ORDER BY name_key") if role in ("admin","stockroom") else []
     if role == "admin":
         result["users"] = accounts.users(db)
+        if "purchases" in modules:
+            result["purchase_drafts"] = records(db,"""SELECT d.*,c.name supplier FROM purchase_drafts d
+                JOIN contacts c ON c.id=d.supplier_id ORDER BY d.updated DESC,d.id DESC""")
+            for draft in result["purchase_drafts"]:
+                draft.update(json.loads(draft.pop("payload")))
         result["finance_accounts"] = records(db,"SELECT * FROM finance_accounts ORDER BY name")
         result["cash_accounts"] = treasury.balances(db)
         purchase_activity = defaultdict(list)
@@ -465,12 +485,10 @@ def change_order(db, data):
     return identifier
 
 
-def receive_purchase(db, data):
+def purchase_details(db, data):
     supplier = contact_id(db,data.get("supplier_id"),"supplier")
     invoice = clean(data,"invoice")
-    identifier = db.execute("INSERT INTO purchases(supplier_id,invoice,created,total) VALUES (?,?,?,0)",
-                            (supplier,invoice,now())).lastrowid
-    total = 0
+    lines = []
     for line in line_items(data):
         product = product_row(db,line.get("product_id"))
         lot = clean(line,"lot")
@@ -479,7 +497,48 @@ def receive_purchase(db, data):
             raise ValueError("Received batches must have an expiry date of today or later.")
         quantity = integer(line.get("quantity"))
         cost = money(line.get("cost"))
-        batch = db.execute("SELECT * FROM batches WHERE product_id=? AND lot=?",(product["id"],lot)).fetchone()
+        lines.append(dict(product_id=product["id"],lot=lot,expiry=expiry,quantity=quantity,cost=cost))
+    return supplier,invoice,lines
+
+
+def current_purchase_draft(db, data):
+    identifier = integer(data["draft_id"])
+    revision = integer(data.get("revision"))
+    draft = db.execute("SELECT id,revision FROM purchase_drafts WHERE id=?",(identifier,)).fetchone()
+    if not draft or draft["revision"] != revision:
+        raise accounts.AccountError("This draft was changed or posted. Reopen Purchases to see the current version.",409)
+    return identifier
+
+
+def save_purchase_draft(db, data):
+    identifier = current_purchase_draft(db,data) if data.get("draft_id") is not None else None
+    supplier,invoice,lines = purchase_details(db,data)
+    if db.execute("SELECT 1 FROM purchases WHERE supplier_id=? AND invoice=?",(supplier,invoice)).fetchone():
+        raise accounts.AccountError("That supplier invoice has already been posted.",409)
+    total = sum(line["cost"]*line["quantity"] for line in lines)
+    for line in lines:
+        line["cost"] = str(Decimal(line["cost"])/100)
+    payload = json.dumps(dict(lines=lines,paid=data.get("paid") is True,method=data.get("method"),bank_id=data.get("bank_id")))
+    if identifier is None:
+        return db.execute("""INSERT INTO purchase_drafts(supplier_id,invoice,payload,total,updated)
+            VALUES (?,?,?,?,?)""",(supplier,invoice,payload,total,now())).lastrowid
+    db.execute("""UPDATE purchase_drafts SET supplier_id=?,invoice=?,payload=?,total=?,updated=?,revision=revision+1
+        WHERE id=?""",(supplier,invoice,payload,total,now(),identifier))
+    return identifier
+
+
+def receive_purchase(db, data):
+    draft_id = current_purchase_draft(db,data) if data.get("draft_id") is not None else None
+    supplier,invoice,lines = purchase_details(db,data)
+    existing_draft = db.execute("SELECT id FROM purchase_drafts WHERE supplier_id=? AND invoice=?",(supplier,invoice)).fetchone()
+    if existing_draft and existing_draft["id"] != draft_id:
+        raise accounts.AccountError("A draft already exists for this supplier invoice. Open that draft to post it.",409)
+    identifier = db.execute("INSERT INTO purchases(supplier_id,invoice,created,total) VALUES (?,?,?,0)",
+                            (supplier,invoice,now())).lastrowid
+    total = 0
+    for line in lines:
+        product_id,lot,expiry,quantity,cost = (line[key] for key in ("product_id","lot","expiry","quantity","cost"))
+        batch = db.execute("SELECT * FROM batches WHERE product_id=? AND lot=?",(product_id,lot)).fetchone()
         if batch and batch["expiry"] != expiry:
             raise ValueError(f"Batch {lot} already has a different expiry date.")
         if batch:
@@ -487,12 +546,14 @@ def receive_purchase(db, data):
             db.execute("UPDATE batches SET quantity=quantity+?,cost=? WHERE id=?", (quantity,cost,batch_id))
         else:
             batch_id = db.execute("INSERT INTO batches(product_id,lot,expiry,cost,quantity) VALUES (?,?,?,?,?)",
-                                  (product["id"],lot,expiry,cost,quantity)).lastrowid
+                                  (product_id,lot,expiry,cost,quantity)).lastrowid
         db.execute("INSERT INTO purchase_lines(purchase_id,batch_id,quantity,cost) VALUES (?,?,?,?)",(identifier,batch_id,quantity,cost))
         total += cost * quantity
     db.execute("UPDATE purchases SET total=? WHERE id=?",(total,identifier))
     if data.get("paid") is True and total:
         pay_purchase(db,{"id":identifier,"method":data.get("method",""),"bank_id":data.get("bank_id")})
+    if draft_id is not None:
+        db.execute("DELETE FROM purchase_drafts WHERE id=?",(draft_id,))
     return identifier
 
 
@@ -844,6 +905,10 @@ def audit_change(db, user, path, identifier, data):
         detail = payment_detail(db,data.get("payment"),data.get("bank_id")) if status == "paid" else ""
         audit.log(db,user,stamp,audit.ORDER_ACTIONS[status],"sale",identifier,audit.order_reference(identifier),detail)
         return
+    if path == "/api/purchase-drafts":
+        reference = db.execute("SELECT invoice FROM purchase_drafts WHERE id=?",(identifier,)).fetchone()[0]
+        audit.log(db,user,stamp,"Saved purchase draft","purchase draft",identifier,reference)
+        return
     if path in ("/api/purchases","/api/purchase-payment","/api/customer-payment"):
         customer = path == "/api/customer-payment"
         kind = "sale" if customer else "purchase"
@@ -913,6 +978,7 @@ def audit_change(db, user, path, identifier, data):
 
 
 ACTIONS = {"/api/orders":create_order,"/api/order-status":change_order,"/api/purchases":receive_purchase,
+           "/api/purchase-drafts":save_purchase_draft,
            "/api/purchase-payment":pay_purchase,"/api/customer-payment":pay_customer,"/api/finance-accounts":add_finance_account,
            "/api/contacts":save_contact,"/api/products":save_product,"/api/adjustments":adjust_stock,"/api/ledger":add_entry,
            "/api/inventory-categories":add_inventory_category,
@@ -925,6 +991,7 @@ ACCOUNT_ROUTES = {"/api/setup","/api/login","/api/logout","/api/password","/api/
 PAGE_MODULES = {"purchases":{"purchases"},"suppliers":{"purchases"},"finance":{"finance"},
                 "reports":{"reports","profit_loss"},"activity":{"activity"}}  # any one of these
 POST_MODULES = {"/api/purchases":"purchases","/api/purchase-payment":"purchases","/api/ledger":"finance",
+                "/api/purchase-drafts":"purchases",
                 "/api/finance-accounts":"finance","/api/banks":"finance","/api/cash-opening":"finance",
                 "/api/cash-transfer":"finance","/api/invoice-returns":"returns","/api/invoice-refunds":"returns",
                 "/api/product-import":"import"}
@@ -1213,7 +1280,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif subscription["state"] == "suspended":
                     self.json({"error":suspended_message(tenant),"subscription":subscription},403)
                 elif path == "/api/state":
-                    result = staff_state(db,user)
+                    result = staff_state(db,user,tenant["modules"])
                     result["pages"] = allowed_pages(tenant,result["pages"])
                     result["modules"] = sorted(tenant["modules"])
                     self.json(dict(result,subscription=subscription,pharmacy=pharmacy))
