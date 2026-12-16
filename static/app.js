@@ -646,7 +646,10 @@ function inventoryPage() {
     inventoryTab==='expiry'&&batch.expiry>=data.today&&batch.expiry<=expiringUntil ||
     inventoryTab==='expired'&&batch.expiry<data.today);
   const expiryMatches=new Set(data.batches.filter(matchesExpiry).map(batch=>batch.product_id));
-  const products = data.products.filter(p=>(!inventoryCategory||p.category.toLowerCase()===inventoryCategory)&&matches(p.name,p.sku,p.category)&&(
+  const terms=medicineWords(filter);
+  const findProduct=(product,...extra)=>matches(product.name,product.sku,product.category,product.shelf_location,...extra)||
+    matchesMedicine(medicineIndex(product),terms);
+  const products = data.products.filter(p=>(!inventoryCategory||p.category.toLowerCase()===inventoryCategory)&&findProduct(p)&&(
     inventoryTab==='all'||(inventoryTab==='low'&&p.available<=p.reorder)||
     expiryMatches.has(p.id)));
   const headers = ['Product','Category','In stock','Available to sell','Earliest expiry',...(isAdmin()?['Sale price']:[]),''];
@@ -661,13 +664,13 @@ function inventoryPage() {
   const rows = categories.filter(([key])=>groups.has(key)).map(([key,name])=>{
     const items=groups.get(key);
     return `<tr class="inventory-group"><th scope="row" colspan="${headers.length}">${esc(name)} <span>${items.length} ${items.length===1?'product':'products'}</span></th></tr>${items.map(p=>`<tr>
-    <td><strong class="primary-cell">${esc(p.name)}</strong><small class="cell-sub">${esc(p.sku)} · ${esc(p.unit)}</small></td><td>${esc(p.category)}</td><td>${p.stock}</td>
+    <td><strong class="primary-cell">${esc(p.name)}</strong><small class="cell-sub">${[medicineDescription(p),p.sku,p.unit,p.shelf_location&&`Shelf ${p.shelf_location}`].filter(Boolean).map(esc).join(' · ')}</small></td><td>${esc(p.category)}</td><td>${p.stock}</td>
     <td>${p.available<=p.reorder?badge('picking',p.available+' available'):p.available}</td>
     <td>${p.expiry?dateLabel(p.expiry):'—'}</td>${isAdmin()?`<td class="primary-cell nowrap">${cash(p.price)}</td>`:''}
     <td class="right">${btn('Batches',null,action('product-details',p.id),'small')}</td></tr>`).join('')}`;
   }).join('');
   const batchView=inventoryView==='batches';
-  const batchList=batchView?inventoryBatchTable(categories,matchesExpiry):'';
+  const batchList=batchView?inventoryBatchTable(categories,matchesExpiry,findProduct):'';
   return heading('Inventory','Find products, check batches, and see what’s available to sell.',isAdmin()?tools:'')+
     `<section class="panel inventory-list"><div class="list-toolbar inventory-view-bar">
     ${tabs(inventoryView,[['batches','By batch'],['products','By product']],'inventory-view')}
@@ -675,10 +678,10 @@ function inventoryPage() {
     <div class="list-toolbar">${tabs(inventoryTab,[['all',batchView?'All batches':'All products'],['low','Low stock'],['expiry','Expiring soon'],['expired','Expired']], 'inventory')}
     <div class="heading-actions"><label class="select-wrap"><span class="sr-only">Inventory category</span><select id="inventory-category" aria-label="Inventory category">
     ${option('','All categories',!inventoryCategory)}${categories.map(([key,name])=>option(key,name,key===inventoryCategory)).join('')}</select></label>
-    ${searchBox(batchView?'Search product, SKU or batch…':'Search products or SKU…')}</div></div>${batchView?batchList:table(headers,rows,'No products in this view.')}</section>`;
+    ${searchBox(batchView?'Search medicine, shelf or batch…':'Search medicine, SKU or shelf…')}</div></div>${batchView?batchList:table(headers,rows,'No products in this view.')}</section>`;
 }
 
-function inventoryBatchTable(categories,matchesExpiry) {
+function inventoryBatchTable(categories,matchesExpiry,findProduct) {
   const products=new Map(data.products.map(product=>[product.id,product]));
   const groups=new Map();
   for (const batch of data.batches) {
@@ -686,7 +689,7 @@ function inventoryBatchTable(categories,matchesExpiry) {
     if (!product) continue;
     const category=product.category.toLowerCase();
     if (inventoryCategory&&category!==inventoryCategory) continue;
-    if (!matches(product.name,product.sku,product.category,batch.lot)) continue;
+    if (!findProduct(product,batch.lot)) continue;
     if (inventoryTab==='low'&&product.available>product.reorder) continue;
     if ((inventoryTab==='expiry'||inventoryTab==='expired')&&!matchesExpiry(batch)) continue;
     if (!groups.has(category)) groups.set(category,[]);
@@ -700,7 +703,7 @@ function inventoryBatchTable(categories,matchesExpiry) {
       items.map(({batch,product})=>{
         const expired=batch.expiry<data.today;
         const available=expired?0:Math.max(0,batch.quantity-batch.reserved);
-        return `<tr><td><strong class="primary-cell">${esc(product.name)}</strong><small class="cell-sub">${esc(product.sku)} · ${esc(product.unit)}</small></td>
+        return `<tr><td><strong class="primary-cell">${esc(product.name)}</strong><small class="cell-sub">${[medicineDescription(product),product.sku,product.unit,product.shelf_location&&`Shelf ${product.shelf_location}`].filter(Boolean).map(esc).join(' · ')}</small></td>
           <td class="primary-cell">${esc(batch.lot)}</td><td>${dateLabel(batch.expiry)}${expired?`<small class="cell-sub">${badge('cancelled','Expired')}</small>`:''}</td>
           <td>${fmt.format(batch.quantity)}</td><td>${fmt.format(batch.reserved)}</td><td class="primary-cell">${fmt.format(available)}</td>
           ${manage?`<td class="nowrap">${cash(batch.cost)}</td>`:''}<td class="right">${btn('Product',null,action('product-details',product.id),'small')}
@@ -1139,13 +1142,21 @@ dialog.addEventListener('cancel',event=>{
   if (requestInProgress||printPreparing) event.preventDefault();
 });
 
-function productInput() {
+function productInput(medicine=false) {
   return `<div class="product-entry"><label>Product or SKU<input class="product-picker" role="combobox" aria-autocomplete="list"
-    aria-expanded="false" placeholder="Type a name or scan" autocomplete="off" spellcheck="false"></label>
+    aria-expanded="false" placeholder="${medicine?'Brand, generic name or barcode':'Type a name or scan'}" autocomplete="off" spellcheck="false"></label>
     <div class="product-options" role="listbox" aria-label="Matching products" hidden></div></div>`;
 }
 
 const productLabel=product=>`${product.sku} · ${product.name}`;
+const medicineDescription=product=>[product.generic_name,product.strength,product.dosage_form].filter(Boolean).join(' · ');
+const medicineWords=text=>text.toLowerCase().match(/\d+(?:\.\d+)?|[\p{L}]+/gu)||[];
+const medicineIndex=product=>medicineWords([product.name,product.generic_name,product.strength,product.dosage_form].filter(Boolean).join(' '));
+
+function matchesMedicine(index, terms) {
+  return terms.length>0&&terms.every(term=>index.some(word=>/^\d/.test(term)?word===term:word.includes(term)));
+}
+
 
 function productLookup(products) {
   const codes=new Map(), labels=new Map(), names=new Map();
@@ -1164,7 +1175,8 @@ function productLookup(products) {
 let productOptionsId=0;
 
 function setupProductPicker(lines,products,lookup,choose) {
-  const catalogue=products.map(product=>({product,name:product.name.toLowerCase(),sku:product.sku.toLowerCase()}));
+  const catalogue=products.map(product=>({product,name:product.name.toLowerCase(),sku:product.sku.toLowerCase(),
+    generic:(product.generic_name||'').toLowerCase(),index:medicineIndex(product)}));
   let picker=null;
   function close() {
     if (!picker) return;
@@ -1185,12 +1197,13 @@ function setupProductPicker(lines,products,lookup,choose) {
   function open(input) {
     close();
     const query=input.value.toLowerCase().trim();
-    const terms=query.split(/\s+/).filter(Boolean);
+    const terms=medicineWords(query);
     const exact=lookup(input);
     const matches=[], preferred=[];
     for (const entry of catalogue) {
-      if (entry.product!==exact&&terms.every(term=>entry.name.includes(term)||entry.sku.includes(term))) {
-        const bucket=entry.name.startsWith(query)||entry.sku.startsWith(query)?preferred:matches;
+      const ranked=entry.name.startsWith(query)||entry.sku.startsWith(query)||entry.generic.startsWith(query);
+      if (entry.product!==exact&&(!query||entry.sku.includes(query)||matchesMedicine(entry.index,terms))) {
+        const bucket=ranked?preferred:matches;
         if (bucket.length<9) bucket.push(entry.product);
       }
     }
@@ -1201,7 +1214,7 @@ function setupProductPicker(lines,products,lookup,choose) {
     input.setAttribute('aria-expanded','true');
     options.hidden=false;
     options.innerHTML=items.map((item,index)=>`<div role="option" id="${options.id}-${index}" data-product-choice="${index}" aria-selected="false">
-      <strong>${esc(item.name)}</strong><small>${esc(item.sku)} · ${fmt.format(item.available)} available</small></div>`).join('')||
+      <strong>${esc(item.name)}</strong><small>${[medicineDescription(item),item.sku,`${fmt.format(item.available)} available`].filter(Boolean).map(esc).join(' · ')}</small></div>`).join('')||
       '<div class="product-empty" role="status">No products match.</div>';
     picker={input,options,items,index:-1,navigated:false};
     const exactIndex=items.indexOf(exact);
@@ -1262,10 +1275,10 @@ function orderForm(productId, lastOrder) {
   const customers=data.contacts.filter(contact=>contact.kind==='customer');
   const bases=data.sale_price_bases||[];
   const cart=new Map();
-  modal('New sale','Search for a medicine or scan its barcode.',`
+  modal('New sale','Search by brand, generic name, strength or dosage form, or scan a barcode.',`
     ${lastOrder?`<div class="sale-sent" role="status"><span><strong>${orderNo(lastOrder)}</strong> sent to the stockroom.</span>
       ${btn('View order',null,action('order',lastOrder),'small')}</div>`:''}
-    <div class="sale-search">${productInput()}
+    <div class="sale-search">${productInput(true)}
       ${btn('Browse medicines',null,action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}</div>
     <section class="sale-cart" aria-labelledby="sale-items-heading">
       <div class="transaction-section-head"><h3 id="sale-items-heading">Medicines in this sale</h3><span id="sale-count" class="form-help"></span></div>
@@ -1333,7 +1346,9 @@ function orderForm(productId, lastOrder) {
         return;
       }
       rows.insertAdjacentHTML('beforeend',`<div class="line-item sale-line" data-product-id="${product.id}">
-        <div class="sale-medicine"><strong>${esc(product.name)}</strong><small class="cell-sub">${esc(product.sku)} · ${fmt.format(product.available)} ${esc(product.unit)} available</small></div>
+        <div class="sale-medicine"><strong>${esc(product.name)}</strong>
+          ${medicineDescription(product)?`<small class="cell-sub">${esc(medicineDescription(product))}</small>`:''}
+          <small class="cell-sub">${esc(product.sku)} · ${fmt.format(product.available)} ${esc(product.unit)} available</small></div>
         ${textField('quantity','Quantity',1,`type="number" min="1" max="${Math.min(product.available,10000000)}" required`)}
         <div class="line-amount"><small>Amount</small><span class="sale-line-amount"></span></div>
         <button type="button" class="icon-btn remove-line" aria-label="Remove ${esc(product.name)}">${icon('close',17)}</button>
@@ -1675,11 +1690,16 @@ function orderProgress(status) {
 }
 
 function pickingBatches(order) {
-  const rows = order.lines.map(line=>{
+  const showShelf=order.status==='picking'&&canPick();
+  const lines=showShelf?[...order.lines].sort((a,b)=>
+    Number(!a.shelf_location)-Number(!b.shelf_location)||
+    (a.shelf_location||'').localeCompare(b.shelf_location||'',undefined,{numeric:true})):order.lines;
+  const rows = lines.map(line=>{
     const lots = order.batches.filter(b=>b.product_id===line.product_id).map(b=>
       `${esc(b.lot)} × ${b.quantity} (expires ${dateLabel(b.expiry)})`);
     const missing=order.completed_at?'Batch details unavailable':'No batch reserved';
-    return `<li><strong>${esc(line.name)}</strong> ${lots.join(' · ') || missing}</li>`;
+    return `<li>${showShelf?`<span class="pick-shelf">${line.shelf_location?`Shelf ${esc(line.shelf_location)}`:'Shelf not set'}</span>`:''}
+      <strong>${esc(line.name)}</strong> ${lots.join(' · ') || missing}</li>`;
   }).join('');
   return `<div class="pick-list"><strong>${order.completed_at?'Dispensed batches':'Reserved batches'}</strong><ul>${rows}</ul></div>`;
 }
@@ -1927,7 +1947,16 @@ function productForm(id,afterSave,onBack) {
     ${textField('price','Sale price 1 (Rs)',item?item.price/100:'','required type="number" min="0" step="0.01"')}
     ${textField('price_2','Sale price 2 (Rs)',item?.price_2==null?'':item.price_2/100,'type="number" min="0" step="0.01"')}
     ${textField('price_3','Sale price 3 (Rs)',item?.price_3==null?'':item.price_3/100,'type="number" min="0" step="0.01"')}
-    ${textField('reorder','Reorder level',item?.reorder??10,'required type="number" min="0"')}</div>`,
+    ${textField('reorder','Reorder level',item?.reorder??10,'required type="number" min="0"')}</div>
+    <details class="form-disclosure" ${item&&(medicineDescription(item)||item.shelf_location)?'open':''}>
+      <summary>Medicine details and shelf <small>Optional</small></summary>
+      <div class="form-disclosure-body form-grid">
+        ${textField('generic_name','Generic name',item?.generic_name,'maxlength="250" placeholder="e.g. Paracetamol"')}
+        ${textField('strength','Strength',item?.strength,'maxlength="250" placeholder="e.g. 500 mg"')}
+        ${textField('dosage_form','Dosage form',item?.dosage_form,'maxlength="250" placeholder="e.g. Tablet"')}
+        ${textField('shelf_location','Shelf location',item?.shelf_location,'maxlength="250" placeholder="e.g. A-03"')}
+      </div>
+    </details>`,
     form=>submit('products',{...formData(form),id},item?'Product updated.':'Product added.',result=>{
       if (afterSave) { afterSave(result);return; }
       navigate('inventory');
@@ -1942,7 +1971,7 @@ function productForm(id,afterSave,onBack) {
 }
 
 function bulkProducts() {
-  const columns='name,sku,category,unit,price,reorder,batch,expiry,quantity,cost';
+  const columns='name,sku,category,unit,price,reorder,batch,expiry,quantity,cost,generic_name,strength,dosage_form,shelf_location';
   let validated=false;
   let workbook=null;
   let loadingFile=false;
@@ -1953,7 +1982,7 @@ function bulkProducts() {
         <a class="btn small" href="/pharmadesk-product-template.csv" download>Download CSV template</a>
       </div>
       <p>Enter one product per row. Leave SKU blank to generate a barcode. A blank reorder level defaults to 10.</p>
-      <p>For opening stock, fill in batch, expiry (YYYY-MM-DD), quantity and unit cost in PKR.</p>
+      <p>For opening stock, fill in batch, expiry (YYYY-MM-DD), quantity and unit cost in PKR. Medicine details and shelf location are optional.</p>
     </div>
     <label>Excel or CSV file<input name="file" type="file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></label>
     <details class="form-disclosure"><summary>Paste CSV text</summary><div class="form-disclosure-body">
@@ -2059,7 +2088,8 @@ function showImportResult(result) {
   target.innerHTML=`<div class="import-preview"><p><strong>${result.count.toLocaleString()} ${result.count===1?'product':'products'} ready to import</strong>
     ${result.count>result.sample.length?`<small>Showing the first ${result.sample.length} products.</small>`:''}</p>
     <div class="inner-table">${table(['Product','SKU','Sale price','Opening stock'],result.sample.map(product=>`<tr>
-    <td class="primary-cell">${esc(product.name)}</td><td>${product.sku?esc(product.sku):'<small class="cell-sub">Generated on import</small>'}</td><td>${cash(product.price)}</td><td>${product.quantity}</td></tr>`).join(''))}</div></div>`;
+    <td class="primary-cell">${esc(product.name)}${medicineDescription(product)?`<small class="cell-sub">${esc(medicineDescription(product))}</small>`:''}
+    ${product.shelf_location?`<small class="cell-sub">Shelf ${esc(product.shelf_location)}</small>`:''}</td><td>${product.sku?esc(product.sku):'<small class="cell-sub">Generated on import</small>'}</td><td>${cash(product.price)}</td><td>${product.quantity}</td></tr>`).join(''))}</div></div>`;
 }
 
 function productDetails(id) {
@@ -2068,6 +2098,9 @@ function productDetails(id) {
   const batches = data.batches.filter(b=>b.product_id===id);
   const manage = isAdmin();
   modal(esc(item.name),`${esc(item.sku)} · ${esc(item.category)} · ${esc(item.unit)}`,`
+    ${medicineDescription(item)||item.shelf_location?`<div class="detail-status">
+      ${medicineDescription(item)?`<span>${esc(medicineDescription(item))}</span>`:''}
+      ${item.shelf_location?`<strong>Shelf ${esc(item.shelf_location)}</strong>`:''}</div>`:''}
     <div class="product-barcode">${barcodeSvg(item.sku)}${btn('Print labels','receipt',action('print-labels',id),'small')}</div>
     <div class="detail-status">${badge('ready',item.available+' available')}<span>${item.reserved} reserved · ${item.stock} in stock</span></div>
     <div class="inner-table">${table(manage?['Batch','Expiry','Count','Unit cost','']:['Batch','Expiry','Count'],batches.map(b=>`<tr>
@@ -2414,6 +2447,7 @@ function quickFind() {
   function update() {
     const query=input.value.trim().toLowerCase();
     const words=query.split(/\s+/).filter(Boolean);
+    const medicineTerms=medicineWords(query);
     const match=(...fields)=>words.every(word=>fields.join(' ').toLowerCase().includes(word));
     const records=[];
     if (query) {
@@ -2423,8 +2457,9 @@ function quickFind() {
         if (records.length>=5) break;
       }
       for (const product of data.products) {
-        if (match(product.name,product.sku) && (access('inventory') || (canCreateSale()&&product.available>0))) {
-          records.push([product.name,`${product.sku} · ${product.available} available`,'pill',
+        if ((match(product.name,product.sku)||matchesMedicine(medicineIndex(product),medicineTerms)) &&
+            (access('inventory') || (canCreateSale()&&product.available>0))) {
+          records.push([product.name,[medicineDescription(product),product.sku,`${product.available} available`].filter(Boolean).join(' · '),'pill',
             ()=>access('inventory')?productDetails(product.id):orderForm(product.id)]);
         }
         if (records.length>=8) break;

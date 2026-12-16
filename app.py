@@ -38,7 +38,8 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_6"
+SCHEMA_VERSION = "postgres_schema_7"
+PRODUCT_MEDICINE_FIELDS = ("generic_name","strength","dosage_form","shelf_location")
 
 
 def connect(schema):
@@ -70,19 +71,26 @@ def build_schema(db):
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
         return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_6'").fetchone():
+        migrate_medicine_details(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+        return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_5'").fetchone():
         migrate_order_slips(db)
+        migrate_medicine_details(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_4'").fetchone():
         migrate_cash_routes(db)
         migrate_order_slips(db)
+        migrate_medicine_details(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_3'").fetchone():
         migrate_pricing_and_drawers(db)
         migrate_cash_routes(db)
         migrate_order_slips(db)
+        migrate_medicine_details(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key IN ('postgres_schema_1','postgres_schema_2')").fetchone():
@@ -91,6 +99,7 @@ def build_schema(db):
         migrate_pricing_and_drawers(db)
         migrate_cash_routes(db)
         migrate_order_slips(db)
+        migrate_medicine_details(db)
         db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     db.executescript("""
@@ -163,6 +172,7 @@ def build_schema(db):
     migrate_pricing_and_drawers(db)
     migrate_cash_routes(db)
     migrate_order_slips(db)
+    migrate_medicine_details(db)
     finance.account_id(db,"income","Sales returns")
     finance.account_id(db,"expense","Purchase returns")
     if not db.execute("SELECT 1 FROM settings WHERE key='inventory_categories'").fetchone():
@@ -172,6 +182,14 @@ def build_schema(db):
         db.execute("INSERT INTO settings VALUES ('inventory_categories')")
     database.reset_identity_sequences(db)
     db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
+
+
+def migrate_medicine_details(db):
+    db.execute("""ALTER TABLE products
+        ADD COLUMN IF NOT EXISTS generic_name TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS strength TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS dosage_form TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS shelf_location TEXT NOT NULL DEFAULT ''""")
 
 
 def create_purchase_drafts(db):
@@ -319,7 +337,7 @@ def state(db):
                         LEFT JOIN invoice_origins i ON i.kind='sale' AND i.invoice_id=o.id
                         ORDER BY o.id DESC""")
     lines = defaultdict(list)
-    for row in records(db, """SELECT l.*,p.name,p.unit FROM order_lines l JOIN products p ON p.id=l.product_id
+    for row in records(db, """SELECT l.*,p.name,p.unit,p.shelf_location FROM order_lines l JOIN products p ON p.id=l.product_id
                           ORDER BY p.name"""):
         if row["directions"] is not None:
             row["directions"] = json.loads(row["directions"])
@@ -969,6 +987,16 @@ def insert_product(db, fields):
     return db.execute("INSERT INTO products(name,sku,category,unit,price,reorder) VALUES (?,?,?,?,?,?)",fields).lastrowid
 
 
+def save_medicine_details(db, identifier, fields):
+    if fields:
+        assignments = ",".join(f"{column}=?" for column in fields)
+        db.execute(f"UPDATE products SET {assignments} WHERE id=?",(*fields.values(),identifier))
+
+
+def medicine_details(data):
+    return {key:clean(data,key,False) for key in PRODUCT_MEDICINE_FIELDS if key in data}
+
+
 def save_product(db, data):
     fields = with_barcode(db,categorize_product(db,product_fields(data)))
     if data.get("id"):
@@ -976,6 +1004,7 @@ def save_product(db, data):
         db.execute("UPDATE products SET name=?,sku=?,category=?,unit=?,price=?,reorder=? WHERE id=?",(*fields,identifier))
     else:
         identifier = insert_product(db,fields)
+    save_medicine_details(db,identifier,medicine_details(data))
     if "pack_size" in data:
         db.execute("UPDATE products SET pack_size=? WHERE id=?",(integer(data["pack_size"]),identifier))
     if "manufacturer" in data:
@@ -988,7 +1017,7 @@ def save_product(db, data):
 
 
 PRODUCT_IMPORT_LIMIT = 5000
-PRODUCT_IMPORT_HEADER = ("name","sku","category","unit","price","reorder","batch","expiry","quantity","cost")
+PRODUCT_IMPORT_HEADER = ("name","sku","category","unit","price","reorder","batch","expiry","quantity","cost",*PRODUCT_MEDICINE_FIELDS)
 PRODUCT_IMPORT_REQUIRED = set(PRODUCT_IMPORT_HEADER[:5])
 PRODUCT_IMPORT_BATCH = ("batch","expiry","quantity","cost")
 PRODUCT_IMPORT_COLUMNS = set(PRODUCT_IMPORT_HEADER)
@@ -1046,7 +1075,7 @@ def read_product_import(db, source, workbook=None):
                 if expiry < today():
                     raise ValueError("Opening stock must have a current or future expiry date.")
                 batch = (clean(entry,"batch"),expiry,money(entry["cost"]),integer(entry["quantity"]))
-            products.append((fields,batch))
+            products.append((fields,batch,medicine_details(entry)))
         except ValueError as error:
             issues.append({"line":line_number,"message":str(error)})
     if not count:
@@ -1066,15 +1095,16 @@ def import_products(db, data, actor=None):
         "count":len(products),
         "issue_count":len(issues),
         "issues":issues[:30],
-        "sample":[{"name":fields[0],"sku":fields[1],"price":fields[4],"quantity":batch[3] if batch else 0}
-                  for fields,batch in products[:8]],
+        "sample":[{"name":fields[0],"sku":fields[1],"price":fields[4],"quantity":batch[3] if batch else 0,**details}
+                  for fields,batch,details in products[:8]],
     }
     if mode == "preview" or issues:
         return result, (400 if issues and mode == "import" else 200)
     stamp = now()
-    for fields, batch in products:
+    for fields,batch,details in products:
         fields = with_barcode(db,categorize_product(db,fields))
         product_id = insert_product(db,fields)
+        save_medicine_details(db,product_id,details)
         if batch:
             batch_id = db.execute("INSERT INTO batches(product_id,lot,expiry,cost,quantity) VALUES (?,?,?,?,?)",
                                   (product_id,*batch)).lastrowid

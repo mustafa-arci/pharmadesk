@@ -199,6 +199,8 @@ dialog::backdrop {background:#1e142b83}
 .detail-status {display:flex;flex-wrap:wrap;align-items:center;gap:9px;color:#685e7a;font-size:12px}
 .detail-note,.pick-list {background:#f8f5fd;border-radius:7px;padding:8px 10px;color:#5b506f;font-size:12px}
 .pick-list ul {margin:6px 0 0;padding-left:18px}
+.pick-list li + li {margin-top:5px}
+.pick-shelf {display:inline-block;margin-inline-end:5px;padding:1px 5px;border-radius:4px;background:var(--accent-soft,#efe5ff);color:var(--accent-text,#5226a3);font-weight:700}
 .inner-table {border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .inner-table th {border-top:0}
 #toast {position:fixed;right:22px;bottom:20px;color:white;background:#2e2350;box-shadow:0 6px 19px #27194130;border-radius:9px;padding:10px 14px;font-weight:700;font-size:13px;z-index:20;opacity:0;transform:translateY(6px);pointer-events:none;transition:opacity .16s,transform .16s}
