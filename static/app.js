@@ -97,6 +97,7 @@ let stockAlertsTab = 'low';
 let toastTimer;
 let requestInProgress = false;
 let printPreparing = false;
+let dialogOrigin;
 let pharmacyProfile;
 let stateSequence = 0;
 let activitySequence = 0;
@@ -241,6 +242,7 @@ function clearWorkspace() {
   reportSequence++;
   appliedReportDownload=undefined;
   for (const key of Object.keys(reportFilters)) delete reportFilters[key];
+  dialogOrigin=null;
   dialog.close();
   dialog.replaceChildren();
   document.body.classList.remove('nav-open');
@@ -271,7 +273,10 @@ function renderAuth(setup=false, setupCode=false) {
       <button type="submit" class="btn primary">${setup?'Create account':'Sign in'}</button>
     </form>
   </section>`;
-  main.querySelector('form').addEventListener('submit',async event=>{
+  const authForm=main.querySelector('form');
+  const first=authForm.elements.name||(!pharmacyId&&authForm.elements.pharmacy)||authForm.elements.username;
+  first.focus();
+  authForm.addEventListener('submit',async event=>{
     event.preventDefault();
     const form=event.currentTarget;
     const button=form.querySelector('[type="submit"]');
@@ -284,6 +289,7 @@ function renderAuth(setup=false, setupCode=false) {
       if (fields.pharmacy) { try { localStorage.setItem('pharmadesk-pharmacy',fields.pharmacy.trim().toLowerCase()); } catch {} }
       if (location.search) history.replaceState(null,'',location.pathname+location.hash);
       await refresh();
+      main.focus();
     } catch (problem) {
       error.textContent=problem.message;
       if (setup && problem.status===409) await loadSession();
@@ -335,7 +341,7 @@ async function submit(path, payload, message, after) {
     }
   } catch (problem) {
     if (problem.status===401) await loadSession();
-    else if (error) error.textContent = problem.message;
+    else if (error) { error.textContent = problem.message; error.focus(); }
     else toast(problem.message);
   } finally {
     requestInProgress = false;
@@ -358,7 +364,7 @@ function renderNav() {
     ${navigation.map(([title,items])=>group(title,items)).join('')}
     <div class="sidebar-bottom"><div class="store-mark">${icon('store',18)}</div><div><strong>${esc(data.pharmacy_name)}</strong><small>Retail pharmacy · PKR</small></div></div>`;
   const label=nav.find(item=>item[0]===page)[1];
-  document.querySelector('#topbar').innerHTML = `<div class="breadcrumbs"><button class="icon-btn mobile-menu" ${action('menu')} aria-label="Toggle navigation" aria-expanded="${document.body.classList.contains('nav-open')}">${icon('menu')}</button><span class="crumb-root">Workspace</span>${icon('chevron',14)}<strong>${label}</strong></div><div class="top-right"><button class="quick-find-button" ${action('quick-find')} aria-label="Quick find">${icon('search',16)}<span>Quick find</span><kbd>Ctrl K</kbd></button><span class="date-chip">${icon('calendar',16)}${dateLabel(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span>${themeButton()}<span class="top-divider"></span><button class="account-button" ${action('account')} aria-label="My account"><span class="avatar">${esc(initials)}</span><span class="account-summary"><strong>${esc(data.user.name)}</strong><small>${esc(data.roles[data.user.role])}</small></span>${icon('down',14)}</button></div>`;
+  document.querySelector('#topbar').innerHTML = `<div class="breadcrumbs"><button class="icon-btn mobile-menu" ${action('menu')} aria-label="Toggle navigation" aria-expanded="${document.body.classList.contains('nav-open')}">${icon('menu')}</button><span class="crumb-root">Workspace</span>${icon('chevron',14)}<strong>${label}</strong></div><div class="top-right"><button class="quick-find-button" ${action('quick-find')} aria-label="Quick find" aria-keyshortcuts="Control+K Meta+K">${icon('search',16)}<span>Quick find</span><kbd>Ctrl K</kbd></button><button class="icon-btn shortcut-help" ${action('keyboard-help')} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button><span class="date-chip">${icon('calendar',16)}${dateLabel(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span>${themeButton()}<span class="top-divider"></span><button class="account-button" ${action('account')} aria-label="My account"><span class="avatar">${esc(initials)}</span><span class="account-summary"><strong>${esc(data.user.name)}</strong><small>${esc(data.roles[data.user.role])}</small></span>${icon('down',14)}</button></div>`;
   function group(title,items) {
     const visible=items.filter(([route])=>data.pages.includes(route));
     return visible.length?`<div class="nav-group"><div class="nav-label">${title}</div>${visible.map(link).join('')}</div>`:'';
@@ -1045,29 +1051,52 @@ const pages = {dashboard,'inventory-dashboard':inventoryDashboard,sales:salesPag
   reports:reportsPage,settings:pharmacySettings};
 
 function render() {
-  const focused = ['filter','queue-search'].includes(document.activeElement?.id)?document.activeElement:null;
-  const cursor = focused?.selectionStart;
+  const focused = rememberWorkspaceFocus();
   renderNav();
   document.querySelector('#subscription-banner').innerHTML = subscriptionNotice(data.subscription,isAdmin());
   main.classList.toggle('workbench',page==='dashboard'||page==='inventory-dashboard');
-  if (page==='activity' && main.querySelector('#activity-results')) return;
-  if (page==='reports' && main.querySelector('#report-form')) return;
-  if (page==='settings' && main.querySelector('#pharmacy-profile')) return;
-  main.innerHTML = pages[page]();
-  if (page==='activity') loadActivity();
-  if (page==='reports') loadReport();
-  if (page==='settings') loadPharmacySettings();
-  if (focused) {
-    const input = document.getElementById(focused.id);
-    input?.focus();
-    if(input) input.setSelectionRange(cursor,cursor);
+  const loadedPanel={activity:'#activity-results',reports:'#report-form',settings:'#pharmacy-profile'}[page];
+  if (!loadedPanel||!main.querySelector(loadedPanel)) {
+    main.innerHTML = pages[page]();
+    if (page==='activity') loadActivity();
+    if (page==='reports') loadReport();
+    if (page==='settings') loadPharmacySettings();
   }
+  if (focused&&!focused.element.isConnected) restoreWorkspaceFocus(focused);
+}
+
+function rememberWorkspaceFocus(element=document.activeElement) {
+  if (!element||element===document.body||dialog.contains(element)) return null;
+  const {action:task,id,tab,value}=element.dataset;
+  const href=element.getAttribute('href');
+  const attr=(name,value)=>`[${name}="${CSS.escape(value)}"]`;
+  let selector=element.id?`#${CSS.escape(element.id)}`:'';
+  if (!selector&&task) selector=attr('data-action',task)+(id?attr('data-id',id):'');
+  if (!selector&&tab) selector=attr('data-tab',tab)+attr('data-value',value);
+  if (!selector&&href) selector='a'+attr('href',href);
+  if (!selector&&element.name) selector=attr('name',element.name);
+  const scope=element.closest('#topbar,#sidebar,#main');
+  if (!scope) return null;
+  return {element,scope,selector,page,start:element.selectionStart,end:element.selectionEnd};
+}
+
+function restoreWorkspaceFocus(focus) {
+  if (dialog.open||!data) return;
+  const target=focus?.element.isConnected?focus.element:focus?.page===page&&focus.selector?
+    focus.scope.querySelector(focus.selector):null;
+  if (!target||target.disabled) {
+    (localSearch()||main).focus({preventScroll:true});
+    return;
+  }
+  target.focus({preventScroll:true});
+  if (focus.start!=null&&target.setSelectionRange) target.setSelectionRange(focus.start,focus.end);
 }
 
 function modal(title, description, body, onSubmit, submitLabel='Save', wide=false) {
+  if (!dialog.open) dialogOrigin=rememberWorkspaceFocus();
   dialog.classList.toggle('wide',wide);
-  dialog.innerHTML = `<div class="modal-head"><div><h2 id="modal-title">${title}</h2><p>${description}</p></div><button type="button" class="icon-btn" ${action('close')} aria-label="Close dialog">${icon('close')}</button></div>
-    <form><div class="modal-body">${body}<p class="form-error" role="alert"></p></div><div class="modal-footer">${btn(onSubmit?'Cancel':'Close',null,action('close'))}${onSubmit?`<button type="submit" class="btn primary">${submitLabel}</button>`:''}</div></form>`;
+  dialog.innerHTML = `<div class="modal-head"><div><h2 id="modal-title" tabindex="-1">${title}</h2><p>${description}</p></div><button type="button" class="icon-btn" ${action('close')} aria-label="Close dialog">${icon('close')}</button></div>
+    <form><div class="modal-body">${body}<p class="form-error" role="alert" tabindex="-1"></p></div><div class="modal-footer">${btn(onSubmit?'Cancel':'Close',null,action('close'))}${onSubmit?`<button type="submit" class="btn primary">${submitLabel}</button>`:''}</div></form>`;
   dialog.setAttribute('aria-labelledby','modal-title');
   if (!dialog.open) dialog.showModal();
   dialog.querySelectorAll('.payment-fields').forEach(fields=>{
@@ -1085,19 +1114,135 @@ function modal(title, description, body, onSubmit, submitLabel='Save', wide=fals
     event.preventDefault();
     onSubmit?.(event.currentTarget,event.submitter);
   });
+  const first=[...dialog.querySelectorAll('.modal-body input,.modal-body select,.modal-body textarea')]
+    .find(field=>!field.matches(':disabled,[type="hidden"],[readonly]')&&!field.closest('[hidden]'));
+  (first||dialog.querySelector('#modal-title')).focus({preventScroll:true});
 }
 
-function productList(list) {
-  return `<datalist id="product-options">${list.map(p=>option(p.sku+' · '+p.name,p.name)).join('')}</datalist>`;
+dialog.addEventListener('close',()=>{
+  if (dialog.open) return;
+  restoreWorkspaceFocus(dialogOrigin);
+  dialogOrigin=null;
+});
+dialog.addEventListener('cancel',event=>{
+  if (requestInProgress||printPreparing) event.preventDefault();
+});
+
+function productInput() {
+  return `<div class="product-entry"><label>Product or SKU<input class="product-picker" role="combobox" aria-autocomplete="list"
+    aria-expanded="false" placeholder="Type a name or scan" autocomplete="off" spellcheck="false"></label>
+    <div class="product-options" role="listbox" aria-label="Matching products" hidden></div></div>`;
 }
 
-function productInput(list) {
-  return `<label>Product or SKU<input class="product-picker" list="product-options" placeholder="Search or scan a barcode" autocomplete="off"></label>`;
+const productLabel=product=>`${product.sku} · ${product.name}`;
+
+function productLookup(products) {
+  const codes=new Map(), labels=new Map(), names=new Map();
+  for (const product of products) {
+    const name=product.name.toLowerCase();
+    codes.set(product.sku.toLowerCase(),product);
+    labels.set(productLabel(product).toLowerCase(),product);
+    names.set(name,names.has(name)?null:product);
+  }
+  return input=>{
+    const key=input.value.trim().toLowerCase();
+    return codes.get(key)||labels.get(key)||names.get(key);
+  };
 }
 
-function selectedProduct(input,list) {
-  const key = input.value.trim().toLowerCase();
-  return list.find(p=>[p.sku,p.name,p.sku+' · '+p.name].some(value=>value.toLowerCase()===key));
+let productOptionsId=0;
+
+function setupProductPicker(lines,products,lookup,choose) {
+  const catalogue=products.map(product=>({product,name:product.name.toLowerCase(),sku:product.sku.toLowerCase()}));
+  let picker=null;
+  function close() {
+    if (!picker) return;
+    picker.options.hidden=true;
+    picker.input.setAttribute('aria-expanded','false');
+    picker.input.removeAttribute('aria-activedescendant');
+    picker=null;
+  }
+  function highlight(index,scroll=false) {
+    picker.index=index;
+    for (const [i,option] of [...picker.options.children].entries()) option.setAttribute('aria-selected',String(i===index));
+    const option=picker.options.children[index];
+    if (option) {
+      picker.input.setAttribute('aria-activedescendant',option.id);
+      if (scroll) option.scrollIntoView({block:'nearest'});
+    } else picker.input.removeAttribute('aria-activedescendant');
+  }
+  function open(input) {
+    close();
+    const query=input.value.toLowerCase().trim();
+    const terms=query.split(/\s+/).filter(Boolean);
+    const exact=lookup(input);
+    const matches=[], preferred=[];
+    for (const entry of catalogue) {
+      if (entry.product!==exact&&terms.every(term=>entry.name.includes(term)||entry.sku.includes(term))) {
+        const bucket=entry.name.startsWith(query)||entry.sku.startsWith(query)?preferred:matches;
+        if (bucket.length<9) bucket.push(entry.product);
+      }
+    }
+    const items=[...(exact?[exact]:[]),...preferred,...matches].slice(0,9);
+    const options=input.closest('.product-entry').querySelector('.product-options');
+    if (!options.id) options.id=`product-options-${++productOptionsId}`;
+    input.setAttribute('aria-controls',options.id);
+    input.setAttribute('aria-expanded','true');
+    options.hidden=false;
+    options.innerHTML=items.map((item,index)=>`<div role="option" id="${options.id}-${index}" data-product-choice="${index}" aria-selected="false">
+      <strong>${esc(item.name)}</strong><small>${esc(item.sku)} · ${fmt.format(item.available)} available</small></div>`).join('')||
+      '<div class="product-empty" role="status">No products match.</div>';
+    picker={input,options,items,index:-1,navigated:false};
+    const exactIndex=items.indexOf(exact);
+    if (items.length) highlight(exactIndex>=0?exactIndex:items.length===1?0:-1);
+  }
+  lines.addEventListener('input',event=>{
+    if (event.target.matches('.product-picker')) open(event.target);
+  });
+  lines.addEventListener('focusout',event=>{
+    if (event.target===picker?.input) close();
+  });
+  lines.addEventListener('mousedown',event=>{
+    if (event.target.closest('[data-product-choice]')) event.preventDefault();
+  });
+  lines.addEventListener('click',event=>{
+    const option=event.target.closest('[data-product-choice]');
+    if (!option||!picker?.options.contains(option)) return;
+    const input=picker.input;
+    const product=picker.items[Number(option.dataset.productChoice)];
+    close();
+    choose(input,product,false);
+  });
+  lines.addEventListener('keydown',event=>{
+    const input=event.target;
+    if (!input.matches('.product-picker')||event.isComposing||event.ctrlKey||event.metaKey||event.altKey) return;
+    const key=event.key;
+    if (['ArrowDown','ArrowUp','F4'].includes(key)) {
+      event.preventDefault();
+      if (picker?.input!==input || key==='F4') open(input);
+      if (key==='F4'||!picker.items.length) return;
+      const step=key==='ArrowDown'?1:-1;
+      const start=picker.index<0?(step===1?-1:picker.items.length):picker.index;
+      picker.navigated=true;
+      highlight(Math.min(picker.items.length-1,Math.max(0,start+step)),true);
+    } else if (key==='Escape'&&picker?.input===input) {
+      event.preventDefault();
+      close();
+    } else if (key==='Enter') {
+      event.preventDefault();
+      const active=picker?.input===input?picker:null;
+      const product=active?.items[active.index]||lookup(input);
+      if (!product) {
+        if (!active) open(input);
+        input.setCustomValidity(picker.items.length?'Use the arrow keys to choose the exact product.':'No product matches that search.');
+        input.reportValidity();
+        return;
+      }
+      const scan=!active?.navigated&&input.value.trim().toLowerCase()===product.sku.toLowerCase();
+      close();
+      choose(input,product,scan);
+    }
+  });
 }
 
 function orderForm(productId) {
@@ -1109,8 +1254,8 @@ function orderForm(productId) {
     <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
     <label>Slip format<select name="slip_type">${option('normal','Normal Slip')}${option('doctor','Doctor Slip')}</select></label>
     ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
-    <div class="section-label">Order items</div>${productList(available)}<div id="lines"></div>
-    ${btn('Add item','plus',action('add-line'),'small')}
+    <div class="section-label">Order items</div><div id="lines"></div>
+    ${btn('Add item','plus',action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}
     ${data.discount_limit?textField('discount','Sale discount (%)',0,`type="number" min="0" max="${data.discount_limit/100}" step="0.01"`):''}
     ${textField('notes','Order notes (optional)','','maxlength="250" placeholder="Add a note for the stockroom"')}
     <div class="order-total">Order total <strong id="line-total">Rs 0</strong></div>`,form=>{
@@ -1139,7 +1284,7 @@ function purchaseForm(productId,draft) {
   modal(draft?.id?'Edit purchase draft':'Receive stock','Stock and supplier balances update when you post the purchase.',`
     <div class="form-grid"><label>Supplier<select name="supplier_id" aria-label="Supplier" required>${option('','Choose a supplier')}${suppliers.map(c=>option(c.id,c.name,c.id===draft?.supplier_id)).join('')}</select></label>
     ${textField('invoice','Invoice number',draft?.invoice,'required maxlength="250"')}</div>
-    <div class="section-label">Received items</div>${productList(data.products)}<div id="lines"></div>
+    <div class="section-label">Received items</div><div id="lines"></div>
     <div class="heading-actions">${btn('Add item','plus',action('add-line'),'small')}${btn('Add new product','plus','id="purchase-add-product"','small')}</div>
     <p class="form-help">Enter the purchase cost and bonus quantity in the selected unit or pack. Taxes apply after the discount.</p>
     <div class="order-total">Purchase total <strong id="line-total">Rs 0</strong></div>
@@ -1171,9 +1316,10 @@ function purchaseForm(productId,draft) {
   configureLines(true,data.products,productId,draft?.lines);
   function addProduct() {
     const fields=formData(form);
+    const lookup=productLookup(data.products);
     const lines=[...form.querySelectorAll('.line-item')].map(row=>{
       const input=row.querySelector('.product-picker');
-      const selected=selectedProduct(input,data.products);
+      const selected=lookup(input);
       return {product_id:selected?.id,product_input:input.value,
         ...Object.fromEntries(['quantity',...purchaseFields].map(key=>[key,row.querySelector(`[name="${key}"]`).value]))};
     });
@@ -1199,12 +1345,13 @@ function purchaseForm(productId,draft) {
 
 function readSaleLines(products,purchase=false) {
   const lines = [];
+  const lookup=productLookup(products);
   const rows = [...dialog.querySelectorAll('.line-item')];
   const filled = rows.filter(row=>row.querySelector('.product-picker').value.trim()||
     [...row.querySelectorAll('.dose-fields:not(:disabled) input')].some(input=>input.value.trim()));
   for (const row of filled.length?filled:rows) {
     const input = row.querySelector('.product-picker');
-    const product = selectedProduct(input,products);
+    const product = lookup(input);
     if (!product) {
       input.setCustomValidity('Choose a product from the list.');
       input.reportValidity();
@@ -1228,8 +1375,9 @@ const purchaseDefaults={purchase_unit:'unit',bonus:0,discount_kind:'amount',disc
 function configureLines(purchase,products,productId,draftLines,openReturn=false) {
   const lines = dialog.querySelector('#lines');
   const slipFormat=dialog.querySelector('[name="slip_type"]');
+  const lookup=productLookup(products);
   const entry = `<div class="line-item ${purchase?'purchase-line':''}">
-      ${productInput(products)}${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
+      ${productInput()}${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
       ${purchase?textField('lot','Batch number','','required maxlength="250"')+textField('expiry','Expiry','','type="date" required min="'+data.today+'"')+textField('cost','Unit cost (Rs)','','type="number" min="0" step="0.01" required'):
       openReturn?textField('refund_price','Refund per unit (Rs)','','type="number" min="0.01" step="0.01"'):'<div class="line-amount"><small>Amount</small><span>Rs 0</span></div>'}
       <button type="button" class="icon-btn remove-line" aria-label="Remove item">${icon('close',17)}</button>
@@ -1252,7 +1400,7 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
       const directions=row.querySelector('.dose-fields');
       if (directions) directions.hidden=directions.disabled=slipFormat.value!=='doctor';
       const picker=row.querySelector('.product-picker');
-      const product = selectedProduct(picker,products);
+      const product = lookup(picker);
       const count = Number(row.querySelector('[name="quantity"]').value);
       const base=product?.sale_prices?.[basis];
       const missing=!purchase&&!openReturn&&product&&base===undefined;
@@ -1294,55 +1442,70 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
     for (const [index,line] of draftLines.entries()) {
       const row=lines.children[index];
       const product=products.find(product=>product.id===line.product_id);
-      row.querySelector('.product-picker').value=product?`${product.sku} · ${product.name}`:line.product_input||'';
+      row.querySelector('.product-picker').value=product?productLabel(product):line.product_input||'';
       for (const key of ['quantity',...purchaseFields]) row.querySelector(`[name="${key}"]`).value=line[key]??purchaseDefaults[key]??'';
     }
   }
   const preselected=products.find(product=>product.id===productId);
-  if (preselected) lines.querySelector('.product-picker').value=`${preselected.sku} · ${preselected.name}`;
-  dialog.querySelector('[data-action="add-line"]').addEventListener('click',()=>{
-    if (lines.childElementCount>=100) return;
-    lines.insertAdjacentHTML('beforeend',entry);
-    lines.lastElementChild.querySelector('input').focus();
+  if (preselected) lines.querySelector('.product-picker').value=productLabel(preselected);
+  function nextLine(row) {
+    if (row?.nextElementSibling) {
+      row.nextElementSibling.querySelector('.product-picker').focus();
+    } else if (lines.childElementCount<100) {
+      lines.insertAdjacentHTML('beforeend',entry);
+      lines.lastElementChild.querySelector('.product-picker').focus();
+    }
     update();
-  });
+  }
+  dialog.querySelector('[data-action="add-line"]').addEventListener('click',()=>nextLine());
   lines.addEventListener('input',event=>{event.target.setCustomValidity('');update();});
   lines.addEventListener('change',update);
   slipFormat?.addEventListener('change',update);
   if (!purchase) dialog.querySelector('[name="discount"]')?.addEventListener('input',update);
   if (!purchase) dialog.querySelector('[name="price_basis"]')?.addEventListener('change',update);
-  lines.addEventListener('keydown',event=>{
-    const input = event.target.closest('.product-picker');
-    if (!input || event.key!=='Enter') return;
-    event.preventDefault();
-    const product = selectedProduct(input,products);
-    if (!product) {
-      input.setCustomValidity('No product matches this barcode or name.');
-      input.reportValidity();
-      return;
-    }
+  function chooseProduct(input,product,scan) {
     const row = input.closest('.line-item');
-    const existing = [...lines.querySelectorAll('.line-item')].find(other=>other!==row&&selectedProduct(other.querySelector('.product-picker'),products)?.id===product.id);
-    if (existing && !purchase && ![...row.querySelectorAll('.dose-fields:not(:disabled) input')].some(field=>field.value.trim())) {
+    const existing = scan&&[...lines.children].find(other=>other!==row&&lookup(other.querySelector('.product-picker'))?.id===product.id);
+    if (existing&&!purchase&&!openReturn&&slipFormat?.value!=='doctor') {
       const quantity = existing.querySelector('[name="quantity"]');
       quantity.value = Number(quantity.value||0)+1;
       input.value = '';
       update();
       return;
     }
-    input.value = `${product.sku} · ${product.name}`;
-    if (purchase || openReturn) {
-      if (openReturn&&!row.querySelector('[name="refund_price"]').value) row.querySelector('[name="refund_price"]').value=product.price/100;
-      row.querySelector('[name="quantity"]').focus();
-    } else if (lines.childElementCount<100) {
-      lines.insertAdjacentHTML('beforeend',entry);
-      lines.lastElementChild.querySelector('input').focus();
+    input.value=productLabel(product);
+    if (openReturn&&!row.querySelector('[name="refund_price"]').value) row.querySelector('[name="refund_price"]').value=product.price/100;
+    if (scan&&!purchase&&!openReturn&&slipFormat?.value!=='doctor') nextLine(row);
+    else {
+      const quantity=row.querySelector('[name="quantity"]');
+      quantity.focus();
+      quantity.select();
+      update();
     }
-    update();
+  }
+  setupProductPicker(lines,products,lookup,chooseProduct);
+  lines.addEventListener('keydown',event=>{
+    const field=event.target;
+    if (event.defaultPrevented||event.key!=='Enter'||event.ctrlKey||event.metaKey||event.altKey||field.tagName!=='INPUT') return;
+    const row=field.closest('.line-item');
+    const steps=purchase?['quantity','lot','expiry','cost']:openReturn?['quantity','refund_price']:
+      ['quantity',...(slipFormat?.value==='doctor'?[...Object.keys(doseTimes),'note']:[])];
+    const index=steps.indexOf(field.name);
+    if (index<0) return;
+    event.preventDefault();
+    if (!field.reportValidity()) return;
+    const next=row.querySelector(`[name="${steps[index+1]}"]`);
+    if (next) next.focus();
+    else nextLine(row);
   });
   lines.addEventListener('click',event=>{
     const remove = event.target.closest('.remove-line');
-    if (remove && lines.childElementCount>1) { remove.closest('.line-item').remove(); update(); }
+    if (!remove||lines.childElementCount<=1) return;
+    const row=remove.closest('.line-item');
+    const target=row.nextElementSibling||row.previousElementSibling;
+    row.remove();
+    target.querySelector('.product-picker').focus();
+    update();
   });
   update();
 }
@@ -1578,7 +1741,7 @@ function openSaleReturnForm() {
   modal('Open cash return','Record a cash refund when the original invoice cannot be found.',`
     <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
     ${textField('reason','Reason for refund','','required maxlength="250"')}
-    ${productList(products)}<div id="lines"></div>${btn('Add item','plus',action('add-line'),'small')}
+    <div id="lines"></div>${btn('Add item','plus',action('add-line'),'small')}
     <p class="form-help">Returned items stay out of saleable stock until their batch is verified and adjusted in Inventory.</p>
     <div class="order-total">Refund total <strong id="line-total">Rs 0</strong></div>`,form=>{
       const rows=[...form.querySelectorAll('.line-item')].filter(row=>row.querySelector('.product-picker').value.trim());
@@ -1990,9 +2153,11 @@ function paymentForm(kind, documents, after) {
 function navigate(route) {
   if (!data.pages.includes(route)) return;
   document.body.classList.remove('nav-open');
-  if (location.hash!=='#'+route) location.hash=route;
-  if (page!==route) { page=route; filter=''; }
+  const changed=page!==route;
+  if (location.hash!=='#'+route) history.pushState(null,'','#'+route);
+  if (changed) { page=route; filter=''; }
   render();
+  if (changed&&!dialog.open) main.focus();
 }
 
 function openSalesList(tab) {
@@ -2015,17 +2180,52 @@ function openReport(kind) {
   navigate('reports');
 }
 
+function localSearch() {
+  return main.querySelector('#queue-search,#filter,#activity-search,#report-form [name="preset"]');
+}
+
+function focusLocalSearch() {
+  const field=localSearch();
+  if (!field) { quickFind(); return; }
+  field.focus();
+  field.select?.();
+}
+
+function workspaceShortcuts() {
+  if (!data) return [];
+  const orders=tab=>{ openSalesList(tab); focusLocalSearch(); };
+  return [
+    ...(canCreateSale()?[{key:'N',label:'New sale',hint:'Enter a customer order',icon:'cart',run:()=>orderForm()}]:[]),
+    ...(canPick()?[{key:'P',label:'Picking queue',hint:'Orders waiting for preparation',icon:'box',run:()=>orders('picking')}]:[]),
+    ...(canPay()?[{key:'C',label:'Cash counter',hint:'Orders ready for payment',icon:'wallet',run:()=>orders('ready')}]:[]),
+    ...(isAdmin()&&data.pages.includes('purchases')?[{key:'R',label:'Receive stock',hint:'Enter a supplier invoice',icon:'truck',run:()=>purchaseForm()},
+      {key:'O',label:'Purchases',icon:'receipt',run:()=>{navigate('purchases');focusLocalSearch();}}]:[]),
+    ...(data.pages.includes('inventory')?[{key:'I',label:'Inventory',icon:'stack',run:()=>{openStockList();focusLocalSearch();}}]:[]),
+    {key:'H',label:'Home dashboard',icon:'dashboard',run:()=>navigate(data.pages[0])},
+  ];
+}
+
+function keyboardHelp() {
+  if (dialog.open) return;
+  const shortcuts=[['Ctrl / ⌘ + K','Find an action, invoice, product, or contact'],['/','Search the current screen'],
+    ...workspaceShortcuts().map(task=>[`Alt + Shift + ${task.key}`,task.label]),
+    ['↑ / ↓','Move through results, table actions, or filter tabs'],['Enter','Open a result or advance through a line item'],
+    ['F4','Open product choices in a product field'],['Ctrl / ⌘ + I','Add an item'],
+    ['Alt + Shift + D','Remove the current item'],['Ctrl / ⌘ + Enter','Run the form’s main action'],
+    ...(data.pages.includes('purchases')?[['Ctrl / ⌘ + S','Save a purchase draft']]:[]),
+    ['Alt + Shift + T','Print the current document'],['Esc','Close product choices or the active dialog']];
+  modal('Keyboard shortcuts','Use Tab and Shift + Tab to move between fields and actions.',
+    `<dl class="keyboard-shortcuts">${shortcuts.map(([keys,label])=>`<dt><kbd>${esc(keys)}</kbd></dt><dd>${esc(label)}</dd>`).join('')}</dl>`);
+}
+
 function quickFind() {
   if (!data || dialog.open) return;
   const access=route=>data.pages.includes(route);
   const shortcuts=[
-    ...(canCreateSale()?[['New sale','Enter a customer order','cart',()=>orderForm()],
-      ['Add customer','Create a contact','users',()=>contactForm('customer')]]:[]),
-    ...(canPick()?[['Picking queue','Orders waiting for preparation','box',()=>openSalesList('picking')]]:[]),
-    ...(canPay()?[['Cash counter','Orders ready for payment','wallet',()=>openSalesList('ready')]]:[]),
-    ...(isAdmin()?[['Receive stock','Enter a purchase invoice','truck',()=>purchaseForm()],
-      ['Add product','Create an inventory item','plus',()=>productForm()],
-      ['Sales report','View sales totals','trend',()=>openReport('sales')]]:[]),
+    ...workspaceShortcuts().map(task=>[task.label,`${task.hint?task.hint+' · ':''}Alt Shift ${task.key}`,task.icon,task.run]),
+    ...(access('customers')&&staffRight('customers')?[['Add customer','Create a contact','users',()=>contactForm('customer')]]:[]),
+    ...(isAdmin()?[['Add product','Create an inventory item','plus',()=>productForm()]]:[]),
+    ...(access('reports')&&has('reports')?[['Sales report','View sales totals','trend',()=>openReport('sales')]]:[]),
     ...nav.filter(([route])=>access(route)).map(([route,label,image])=>[label,'Open page',image,()=>navigate(route)])
   ];
   modal('Quick find','Search by action, order number, product, or contact.',`
@@ -2033,7 +2233,25 @@ function quickFind() {
     <div id="command-results" class="command-results"></div>`);
   const input=dialog.querySelector('#command-search');
   const results=dialog.querySelector('#command-results');
+  input.setAttribute('role','combobox');
+  input.setAttribute('aria-autocomplete','list');
+  input.setAttribute('aria-controls',results.id);
+  results.setAttribute('role','listbox');
+  results.setAttribute('aria-label','Quick find results');
   let displayed=[];
+  let selected=0;
+  function highlight(index) {
+    selected=index;
+    for (const [position,option] of [...results.querySelectorAll('[role="option"]')].entries()) {
+      option.setAttribute('aria-selected',String(position===index));
+    }
+    const current=results.querySelector(`[data-command-index="${index}"]`);
+    input.setAttribute('aria-expanded',String(!!current));
+    if (current) {
+      input.setAttribute('aria-activedescendant',current.id);
+      current.scrollIntoView({block:'nearest'});
+    } else input.removeAttribute('aria-activedescendant');
+  }
   function update() {
     const query=input.value.trim().toLowerCase();
     const words=query.split(/\s+/).filter(Boolean);
@@ -2046,7 +2264,7 @@ function quickFind() {
         if (records.length>=5) break;
       }
       for (const product of data.products) {
-        if (match(product.name,product.sku) && (access('inventory') || product.available>0)) {
+        if (match(product.name,product.sku) && (access('inventory') || (canCreateSale()&&product.available>0))) {
           records.push([product.name,`${product.sku} · ${product.available} available`,'pill',
             ()=>access('inventory')?productDetails(product.id):orderForm(product.id)]);
         }
@@ -2054,18 +2272,23 @@ function quickFind() {
       }
       for (const contact of data.contacts) {
         if (match(contact.name,contact.phone)) records.push([contact.name,contact.kind==='customer'?'Customer':'Supplier','users',
-          ()=>isAdmin()?showContactLedger(contact.id):contactForm('customer',contact.id)]);
+          ()=>isAdmin()?showContactLedger(contact.id):staffRight('customers')?contactForm('customer',contact.id):navigate('customers')]);
         if (records.length>=10) break;
       }
       if (isAdmin()) for (const receipt of data.purchases) {
         if (match(receipt.invoice,receipt.supplier)) records.push([receipt.invoice,receipt.supplier,'truck',()=>purchaseDetails(receipt.id)]);
         if (records.length>=10) break;
       }
+      if (isAdmin()&&access('purchases')) for (const draft of data.purchase_drafts||[]) {
+        if (match(draft.invoice,draft.supplier)) records.push([draft.invoice,'Purchase draft · '+draft.supplier,'truck',()=>purchaseForm(undefined,draft)]);
+        if (records.length>=10) break;
+      }
     }
     displayed=[...records,...shortcuts.filter(([name,description])=>match(name,description))].slice(0,10);
-    results.innerHTML=displayed.map(([label,description,image],index)=>`<button type="button" data-command-index="${index}">
+    results.innerHTML=displayed.map(([label,description,image],index)=>`<button type="button" tabindex="-1" id="command-option-${index}" role="option" data-command-index="${index}">
       ${icon(image,17)}<span><strong>${esc(label)}</strong><small>${esc(description)}</small></span>${icon('chevron',14)}</button>`).join('')||
       '<p class="empty">No results found.</p>';
+    highlight(0);
   }
   function choose(index) {
     const entry=displayed[index];
@@ -2079,8 +2302,12 @@ function quickFind() {
   });
   input.addEventListener('input',update);
   input.addEventListener('keydown',event=>{
-    if (event.key==='Enter') {event.preventDefault();choose(0);}
-    if (event.key==='ArrowDown') {event.preventDefault();results.firstElementChild?.focus();}
+    if (event.isComposing||event.ctrlKey||event.metaKey||event.altKey) return;
+    if (event.key==='Enter') {event.preventDefault();choose(selected);}
+    if (['ArrowDown','ArrowUp'].includes(event.key)&&displayed.length) {
+      event.preventDefault();
+      highlight(Math.min(displayed.length-1,Math.max(0,selected+(event.key==='ArrowDown'?1:-1))));
+    }
   });
   update();
   input.focus();
@@ -2443,6 +2670,7 @@ const actions = {
   'download-report':downloadReport,
   'report-order':id=>openReportInvoice('sale',id),'report-purchase':id=>openReportInvoice('purchase',id),
   'quick-find':quickFind,
+  'keyboard-help':keyboardHelp,
   'theme':()=>applyTheme(currentTheme()==='dark'?'light':'dark'),
   'go-customers':()=>navigate('customers'),'go-sales':()=>openSalesList(salesTabs[data.user.role][0]),
   'go-finance':()=>navigate('finance'),'go-purchases':()=>navigate('purchases'),
@@ -2472,7 +2700,7 @@ const actions = {
 
 document.addEventListener('click',event=>{
   const control=event.target.closest('[data-action]');
-  if (control) actions[control.dataset.action]?.(control.dataset.id ? Number(control.dataset.id) : undefined);
+  if (control&&allowedAction(control.dataset.action)) actions[control.dataset.action]?.(control.dataset.id ? Number(control.dataset.id) : undefined);
   const tab=event.target.closest('[data-tab]');
   if (tab) {
     if (tab.dataset.tab==='sales') salesTab=tab.dataset.value;
@@ -2504,17 +2732,97 @@ document.addEventListener('input',event=>{
     activityTimer=setTimeout(()=>loadActivity(),250);
   }
 });
-document.addEventListener('keydown',event=>{
-  if (!(event.ctrlKey||event.metaKey)) return;
-  const key=event.key.toLowerCase();
-  const draftButton=dialog.open&&dialog.querySelector('#save-purchase-draft');
-  if (key==='s'&&draftButton) {
+document.querySelector('#skip-workspace').addEventListener('click',event=>{
+  event.preventDefault();
+  main.focus();
+});
+
+function listKeyboard(event) {
+  const field=event.target;
+  const step=event.key==='ArrowDown'||event.key==='ArrowRight'?1:-1;
+  if (field.matches('[data-tab]')&&['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) {
+    const options=[...field.closest('.tabs').querySelectorAll('[data-tab]')];
+    const index=event.key==='Home'?0:event.key==='End'?options.length-1:(options.indexOf(field)+step+options.length)%options.length;
     event.preventDefault();
-    if (!requestInProgress) draftButton.form.requestSubmit(draftButton);
-  } else if (key==='k'&&data&&!dialog.open) {
-    event.preventDefault();
-    quickFind();
+    options[index].click();
+    return;
   }
+  if (field.matches('#filter,#queue-search,#activity-search')&&['ArrowDown','Enter','Escape'].includes(event.key)) {
+    if (event.key==='Escape'&&field.value) {
+      event.preventDefault();
+      field.value='';
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+      return;
+    }
+    const scope=field.closest('.panel')||main;
+    const first=scope.querySelector('tbody button[data-action]:enabled');
+    if (!first||(event.key!=='ArrowDown'&&(event.key!=='Enter'||!field.value.trim()))) return;
+    event.preventDefault();
+    first.focus();
+    if (event.key==='Enter') first.click();
+    return;
+  }
+  if (!field.matches('tbody button[data-action]')||!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return;
+  const row=field.closest('tr');
+  const target=event.key==='Home'?row.parentElement.firstElementChild:event.key==='End'?row.parentElement.lastElementChild:
+    step===1?row.nextElementSibling:row.previousElementSibling;
+  if (!target&&step===-1) {
+    const search=(field.closest('.panel')||main).querySelector('#filter,#queue-search,#activity-search');
+    if (search) {event.preventDefault();search.focus();}
+    return;
+  }
+  const actionName=CSS.escape(field.dataset.action);
+  const next=target?.querySelector(`button[data-action="${actionName}"]:enabled`)||target?.querySelector('button[data-action]:enabled');
+  if (next) {event.preventDefault();next.focus();}
+}
+
+document.addEventListener('keydown',event=>{
+  if (event.defaultPrevented||event.isComposing||!data) return;
+  const key=event.key.toLowerCase();
+  if ((event.ctrlKey||event.metaKey)&&!event.altKey) {
+    if (key==='k'&&!dialog.open) {event.preventDefault();quickFind();return;}
+    if (!dialog.open&&key!=='enter') return;
+    if (key==='i'&&dialog.open) {
+      const add=dialog.querySelector('[data-action="add-line"]');
+      if (add) {event.preventDefault();if (!requestInProgress&&!event.repeat) add.click();}
+      return;
+    }
+    const submitter=key==='s'&&dialog.open?dialog.querySelector('#save-purchase-draft'):
+      key==='enter'?(dialog.open?dialog.querySelector('.modal-footer [type="submit"].primary'):main.querySelector('#report-form [type="submit"]')):null;
+    if (submitter) {
+      event.preventDefault();
+      if (!submitter.disabled&&!requestInProgress&&!event.repeat) submitter.form.requestSubmit(submitter);
+    }
+    return;
+  }
+  if (event.altKey&&event.shiftKey&&!event.ctrlKey&&!event.metaKey) {
+    const letter=event.code.startsWith('Key')?event.code.slice(3):'';
+    if (dialog.open) {
+      if (letter==='D') {
+        const remove=event.target.closest('.line-item')?.querySelector('.remove-line:enabled');
+        if (remove) {event.preventDefault();if (!requestInProgress&&!event.repeat) remove.click();}
+      }
+      if (letter==='T') {
+        const buttons=[...dialog.querySelectorAll('.print-controls button:enabled,[data-print-return]:enabled')];
+        if (!buttons.length) return;
+        event.preventDefault();
+        if (printPreparing||event.repeat) return;
+        const focused=buttons.find(button=>button===document.activeElement);
+        if (focused||buttons.length===1) (focused||buttons[0]).click();
+        else buttons[0].focus();
+      }
+    } else {
+      const task=workspaceShortcuts().find(task=>task.key===letter);
+      if (task) {event.preventDefault();if (!requestInProgress&&!event.repeat) task.run();}
+    }
+    return;
+  }
+  if (dialog.open||event.altKey||event.ctrlKey||event.metaKey) return;
+  if (!event.target.closest('input,select,textarea,[contenteditable="true"]')) {
+    if (key==='?'||(event.code==='Slash'&&event.shiftKey)) {event.preventDefault();keyboardHelp();return;}
+    if (key==='/') {event.preventDefault();focusLocalSearch();return;}
+  }
+  listKeyboard(event);
 });
 document.addEventListener('change',event=>{
   const reportForm=event.target.closest('#report-form');
@@ -2535,9 +2843,11 @@ document.addEventListener('change',event=>{
 window.addEventListener('hashchange',()=>{
   if (!data) return;
   const next=pageFromHash();
-  if (page!==next) {page=next;filter='';}
+  const changed=page!==next;
+  if (changed) {page=next;filter='';}
   document.body.classList.remove('nav-open');
-  if (data) render();
+  render();
+  if (changed&&!dialog.open) main.focus();
 });
 window.addEventListener('afterprint',()=>{
   document.querySelector('#print-receipt').replaceChildren();

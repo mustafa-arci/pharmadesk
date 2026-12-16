@@ -104,7 +104,9 @@ function renderSignIn(setup, codeRequired) {
       <button type="submit" class="btn primary">${setup?'Create account':'Sign in'}</button>
     </form>
   </section>`;
-  main.querySelector('form').addEventListener('submit',async event=>{
+  const authForm=main.querySelector('form');
+  (authForm.elements.name||authForm.elements.username).focus();
+  authForm.addEventListener('submit',async event=>{
     event.preventDefault();
     const form=event.currentTarget, error=form.querySelector('[role="alert"]'), button=form.querySelector('[type="submit"]');
     error.textContent=''; button.disabled=true;
@@ -146,7 +148,8 @@ function render() {
     <div class="sidebar-bottom"><span class="store-mark">${icon('store',18)}</span><div><strong>${esc(data.settings.business_name)}</strong><small>${data.tenants.length} pharmacies</small></div></div>`;
   const label = page==='pharmacy'?esc(detail.tenant.name):pages.find(([key])=>key===page)[1];
   document.querySelector('#topbar').innerHTML = `<div class="breadcrumbs"><button class="icon-btn mobile-menu" ${act('menu')} aria-label="Toggle navigation">${icon('menu')}</button><span class="crumb-root">Super admin</span>${icon('chevron',14)}<strong>${label}</strong></div>
-    <div class="top-right"><span class="date-chip">${day(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span>${themeButton()}<span class="top-divider"></span>
+    <div class="top-right"><button class="quick-find-button" ${act('go-to-page')} aria-label="Go to page" aria-keyshortcuts="Control+K Meta+K">
+    ${icon('search',16)}<span>Go to page</span><kbd>Ctrl K</kbd></button><span class="date-chip">${day(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span>${themeButton()}<span class="top-divider"></span>
     <button class="account-button" ${act('account')} aria-label="My account"><span class="avatar">${esc(initials)}</span><span class="account-summary"><strong>${esc(data.admin.name)}</strong><small>Super admin</small></span></button></div>`;
   document.body.classList.remove('nav-open');
   main.innerHTML = views[page]();
@@ -342,8 +345,8 @@ async function loadActivity() {
 // ------------------------------------------------------------ forms
 function form(title, text, body, submitLabel, onSubmit, wide=false) {
   dialog.className = wide?'wide':'';
-  dialog.innerHTML = `<form><div class="modal-head"><div><h2>${title}</h2><p>${text}</p></div><button type="button" class="icon-btn" ${act('close')} aria-label="Close">${icon('close',18)}</button></div>
-    <div class="modal-body">${body}<p class="form-error" role="alert"></p></div>
+  dialog.innerHTML = `<form><div class="modal-head"><div><h2 id="admin-dialog-title" tabindex="-1">${title}</h2><p>${text}</p></div><button type="button" class="icon-btn" ${act('close')} aria-label="Close">${icon('close',18)}</button></div>
+    <div class="modal-body">${body}<p class="form-error" role="alert" tabindex="-1"></p></div>
     <div class="modal-footer"><button type="button" class="btn" ${act('close')}>Cancel</button><button type="submit" class="btn primary">${submitLabel}</button></div></form>`;
   const element = dialog.querySelector('form');
   element.addEventListener('submit',async event=>{
@@ -353,10 +356,14 @@ function form(title, text, body, submitLabel, onSubmit, wide=false) {
     const button=element.querySelector('[type="submit"]'), error=element.querySelector('.form-error');
     button.disabled=true; error.textContent='';
     try { await onSubmit(Object.fromEntries(new FormData(element)),element); }
-    catch (problem) { if (!problem.quiet) error.textContent=problem.message; }
+    catch (problem) { if (!problem.quiet) { error.textContent=problem.message;error.focus(); } }
     finally { busy=false; button.disabled=false; }
   });
-  dialog.showModal();
+  dialog.setAttribute('aria-labelledby','admin-dialog-title');
+  if (!dialog.open) dialog.showModal();
+  const first=[...element.querySelectorAll('.modal-body input,.modal-body select,.modal-body textarea')]
+    .find(field=>!field.matches(':disabled,[type="hidden"],[readonly]')&&!field.closest('[hidden]'));
+  (first||dialog.querySelector('#admin-dialog-title')).focus({preventScroll:true});
   return element;
 }
 
@@ -365,6 +372,18 @@ async function saved(message) {
   toast(message);
   data = await get('overview');
   await route();
+  if (!dialog.open) main.focus({preventScroll:true});
+}
+
+function goToPage() {
+  if (dialog.open) return;
+  form('Go to page','Use / to search a list and Ctrl or Command + Enter to submit a form.',
+    select('destination','Page',pages.map(([key,label])=>[key,label]),page==='pharmacy'?'pharmacies':page),
+    'Open page',async ({destination})=>{
+      dialog.close();
+      if (location.hash!=='#'+destination) location.hash=destination;
+      else main.focus();
+    });
 }
 
 const planChoices = (blank='No plan') => [['',blank],...data.plans.filter(p=>p.active).map(p=>[p.id,`${p.name} · ${rs(p.price)} / ${p.months===1?'month':p.months+' months'}`])];
@@ -524,6 +543,7 @@ function planForm(id) {
 
 const actions = {
   theme:toggleTheme,
+  'go-to-page':goToPage,
   menu:()=>document.body.classList.toggle('nav-open'),
   close:()=>dialog.close(),
   'new-pharmacy':()=>pharmacyForm(),
@@ -570,10 +590,10 @@ document.addEventListener('click',event=>{
   const control = event.target.closest('[data-action]');
   if (control?.tagName==='A') event.preventDefault();
   const invoiceTab = event.target.closest('[data-invoice-filter]');
-  if (invoiceTab) { invoiceFilter=invoiceTab.dataset.invoiceFilter; render(); }
+  if (invoiceTab) { invoiceFilter=invoiceTab.dataset.invoiceFilter; render(); main.querySelector(`[data-invoice-filter="${invoiceFilter}"]`)?.focus(); }
   if (control) actions[control.dataset.action]?.(control.dataset.id?Number(control.dataset.id):undefined);
   const filter = event.target.closest('[data-filter]');
-  if (filter) { pharmacyFilter=filter.dataset.filter; render(); }
+  if (filter) { pharmacyFilter=filter.dataset.filter; render(); main.querySelector(`[data-filter="${pharmacyFilter}"]`)?.focus(); }
   const copy = event.target.closest('[data-copy]');
   if (copy) navigator.clipboard.writeText(copy.dataset.copy).then(()=>toast('Copied.'),()=>toast('Copy failed. Select the text and copy it.'));
 });
@@ -599,5 +619,39 @@ document.addEventListener('submit',async event=>{
   } catch (problem) { error.textContent=problem.message; }
   finally { button.disabled=false; }
 });
-addEventListener('hashchange',()=>{ if (data) route(); });
+document.querySelector('.skip-workspace').addEventListener('click',event=>{event.preventDefault();main.focus();});
+dialog.addEventListener('cancel',event=>{if (busy) event.preventDefault();});
+document.addEventListener('keydown',event=>{
+  if (!data||event.defaultPrevented||event.isComposing) return;
+  const key=event.key;
+  const field=event.target;
+  if ((event.ctrlKey||event.metaKey)&&!event.altKey) {
+    if (key.toLowerCase()==='k'&&!dialog.open) {event.preventDefault();goToPage();}
+    if (key==='Enter') {
+      const button=(dialog.open?dialog:main.querySelector('#settings-form'))?.querySelector('[type="submit"]');
+      if (button) {event.preventDefault();if (!busy&&!event.repeat&&!button.disabled) button.form.requestSubmit(button);}
+    }
+    return;
+  }
+  if (dialog.open||event.altKey) return;
+  const search=main.querySelector('.list-toolbar input[type="search"]');
+  if (key==='/'&&!field.closest('input,textarea,select,[contenteditable="true"]')) {
+    event.preventDefault();
+    if (search) {search.focus();search.select();} else goToPage();
+  } else if (field===search&&key==='ArrowDown') {
+    event.preventDefault();
+    main.querySelector('tbody a[href],tbody button[data-action]:enabled')?.focus();
+  } else if (field.matches('[data-filter],[data-invoice-filter]')&&['ArrowLeft','ArrowRight'].includes(key)) {
+    const options=[...field.closest('.tabs').querySelectorAll('button')];
+    const step=key==='ArrowLeft'?-1:1;
+    event.preventDefault();
+    options[(options.indexOf(field)+step+options.length)%options.length].click();
+  } else if (field.matches('tbody a[href],tbody button[data-action]')&&['ArrowDown','ArrowUp'].includes(key)) {
+    const row=field.closest('tr');
+    const next=key==='ArrowDown'?row.nextElementSibling:row.previousElementSibling;
+    const control=next?.querySelector('a[href],button[data-action]:enabled')||(!next&&key==='ArrowUp'?search:null);
+    if (control) {event.preventDefault();control.focus();}
+  }
+});
+addEventListener('hashchange',async()=>{ if (data) { await route();if (!dialog.open) main.focus(); } });
 boot().catch(error=>{ main.textContent=error.message; });
