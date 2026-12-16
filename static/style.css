@@ -715,3 +715,30 @@ td.negative, .negative {color:#b42318}
 .invoice-notes {margin-top:12px!important;color:#4a4458}
 .invoice-pay {margin-top:16px;padding:10px;border:1px solid #d9ccf7;border-radius:6px;white-space:pre-line}
 .invoice-paper footer {margin-top:22px;text-align:center;color:#6e687e;font-size:9pt}
+
+dialog:has(.print-editor-form) {width:min(1050px,calc(100% - 28px))}
+.print-template-editor {display:grid;grid-template-columns:minmax(290px,.95fr) minmax(0,1.05fr);gap:18px;align-items:start}
+.print-editor-fields,.print-general,.print-size-editor {display:grid;gap:10px;min-width:0}
+.print-general[hidden],.print-size-editor[hidden] {display:none}
+.print-editor-fields .tabs {align-self:start}
+.print-template-editor fieldset {border:1px solid var(--line);border-radius:7px;padding:8px;margin:0;min-width:0}
+.print-template-editor legend {font-size:12px;font-weight:700;padding-inline:4px}
+.print-design-cards {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.print-design-cards .btn {justify-content:flex-start}
+.print-design-cards .btn[aria-pressed=true] {border-color:var(--purple);box-shadow:inset 0 0 0 1px var(--purple)}
+.design-swatch {width:22px;height:14px;flex:none;border-radius:3px;background:linear-gradient(155deg,var(--swatch) 62%,var(--swatch-accent) 62%)}
+.print-editor-preview {min-width:0}
+.print-editor-preview .preview-stage,.live-print-preview .preview-stage {max-height:54vh;overflow:auto}
+.live-print-options {flex-wrap:wrap}
+.live-print-preview .preview-stage {margin:0 8px 8px}
+@media(max-width:680px) {
+  .print-template-editor {grid-template-columns:minmax(0,1fr)}
+  .print-editor-preview .preview-stage {max-height:48vh}
+}
+dialog[open]:has(.print-editor-form) {display:flex;flex-direction:column;overflow:hidden}
+dialog:has(.print-editor-form) .modal-head,.print-editor-form .modal-footer {flex-shrink:0}
+.print-editor-form {display:flex;flex-direction:column;min-height:0}
+.print-editor-form .modal-body {overflow:auto;min-height:0}
+@media(min-width:681px) {
+  .print-editor-preview {position:sticky;top:0}
+}

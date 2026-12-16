@@ -56,6 +56,7 @@ main{max-width:1180px;margin:auto;padding:26px}
   <aside class="controls" aria-label="Template options">
     <div class="control-group"><h2>Template</h2><div id="template-options" class="choice" role="group" aria-label="Template"></div></div>
     <div class="control-group"><h2>Paper size</h2><div id="size-options" class="choice" role="group" aria-label="Paper size"></div></div>
+    <div class="control-group"><h2>Design</h2><div id="design-options" class="choice" role="group" aria-label="Design"></div></div>
     <button type="button" id="print-button">Print sample</button>
     <p class="control-note">Sample records and pharmacy details</p>
   </aside>
@@ -66,11 +67,12 @@ main{max-width:1180px;margin:auto;padding:26px}
 </div>
 </main>
 <script type="module">
-import {paperSizes as sizes,pageRule,renderPrintLayout} from "/print-layouts.js";
+import {paperSizes as sizes,pageRule,renderPrintLayout,printDesigns,thermalSize} from "/print-layouts.js";
 import {templates,templateKind,templateSizes,sampleTemplate} from "/print-samples.js";
 const search=new URLSearchParams(location.search);
 let template=Object.hasOwn(templates,search.get('template'))?search.get('template'):'invoice';
 let size=search.get('size');
+let design=Object.hasOwn(printDesigns,search.get('design'))?search.get('design'):'classic';
 const allowed=()=>templateSizes(template);
 if (!allowed().includes(size)) size=allowed()[0];
 const byId=id=>document.getElementById(id);
@@ -83,13 +85,14 @@ function previewScale(){
 }
 function paint(){
   const dimensions=sizes[size];
-  renderPrintLayout(paper,templateKind(template),size,sampleTemplate(template));
+  renderPrintLayout(paper,templateKind(template),size,{...sampleTemplate(template),design});
   byId('paper-rule').textContent=pageRule(size);
   byId('preview-name').textContent=templates[template];
-  byId('preview-size').textContent=templateKind(template)==='invoice'?`${dimensions.label} thermal roll`:`${dimensions.label} · ${dimensions.width} × ${dimensions.height} mm`;
+  byId('preview-size').textContent=thermalSize(size)?`${dimensions.label} thermal roll`:`${dimensions.label} · ${dimensions.width} × ${dimensions.height} mm`;
   for (const button of byId('template-options').children) button.setAttribute('aria-pressed',String(button.dataset.template===template));
   byId('size-options').innerHTML=allowed().map(value=>`<button type="button" data-size="${value}" aria-pressed="${value===size}">${sizes[value].label}</button>`).join('');
-  history.replaceState(null,'',`?template=${template}&size=${size}`);
+  for (const button of byId('design-options').children) button.setAttribute('aria-pressed',String(button.dataset.design===design));
+  history.replaceState(null,'',`?template=${template}&size=${size}&design=${design}`);
   previewScale();
 }
 byId('template-options').innerHTML=Object.entries(templates).map(([key,label])=>`<button type="button" data-template="${key}">${label}</button>`).join('');
@@ -106,7 +109,17 @@ byId('size-options').addEventListener('click',event=>{
   paint();
   byId('size-options').querySelector('[aria-pressed="true"]').focus();
 });
-byId('print-button').addEventListener('click',()=>window.print());
+byId('design-options').innerHTML=Object.entries(printDesigns).map(([key,preset])=>
+  `<button type="button" data-design="${key}">${preset.label}</button>`).join('');
+byId('design-options').addEventListener('click',event=>{
+  if (!event.target.dataset.design) return;
+  design=event.target.dataset.design;
+  paint();
+});
+byId('print-button').addEventListener('click',()=>{
+  if (thermalSize(size)) byId('paper-rule').textContent=pageRule(size,Math.ceil(paper.offsetHeight*25.4/96)+2);
+  window.print();
+});
 new ResizeObserver(previewScale).observe(stage);
 paint();
 </script>

@@ -64,3 +64,52 @@
   .paper .ledger-table tfoot {display:table-row-group}
   .paper tr,.paper li {break-inside:avoid}
 }
+
+/* Design presets share the same document fields and physical paper sizes. */
+.paper {font-size:calc(10pt * var(--print-scale,1))}
+.paper.thermal {font-size:calc(8pt * var(--print-scale,1))}
+.paper.narrow {font-size:calc(7.5pt * var(--print-scale,1))}
+.paper.ledger.a5,.paper.invoice-sheet.a5 {font-size:calc(8.2pt * var(--print-scale,1))}
+.paper.invoice-sheet {padding:14mm}
+.paper.invoice-sheet.a5 {padding:9mm}
+.invoice-sheet .sale-header {text-align:left;padding-bottom:4mm}
+.invoice-sheet .sale-header .printed-logo {margin-inline:0}
+.invoice-sheet .sale-title {text-align:left;font-size:1.3em;border-style:solid;padding:2mm 1.5mm}
+.invoice-sheet .sale-meta {grid-template-columns:max-content minmax(0,1fr);gap:1mm 4mm}
+.invoice-sheet .sale-meta dd {text-align:left}
+.invoice-sheet table {border-collapse:collapse;width:100%;margin:4mm 0;font-size:inherit}
+.paper.invoice-sheet th,.paper.invoice-sheet td {color:inherit;padding:2.2mm 1.4mm;background:transparent;border:0;border-bottom:1px solid #d9d7dd;vertical-align:top}
+.invoice-sheet th:first-child,.invoice-sheet td:first-child {text-align:left;overflow-wrap:anywhere}
+.invoice-sheet th:not(:first-child),.invoice-sheet td:not(:first-child) {text-align:right;white-space:nowrap}
+.invoice-sheet .item-unit {display:block;font-size:.86em;font-weight:400;color:#4d4852}
+.invoice-sheet .sale-total {margin-left:auto;max-width:85mm}
+.invoice-barcode {margin:2mm auto 0;width:min(46mm,95%);color:#161616}
+.invoice-barcode svg {display:block;width:100%;height:auto;max-height:11mm}
+.paper-signatures {display:flex;justify-content:space-between;gap:6mm;margin-top:11mm}
+.paper-signatures span {min-width:26%;border-top:1px solid var(--print-accent);padding-top:1mm}
+.sale-footer p+p {margin-top:1mm}
+
+.paper.design-bold .sale-header,.paper.design-bold .ledger-heading {background:var(--print-accent);color:white;padding:3mm}
+.paper.design-bold .sale-title {border:0;background:var(--print-secondary);color:#151515;padding-inline:1.5mm}
+.paper.design-bold .ledger-heading h2,.paper.design-bold .ledger-heading p {color:white}
+.paper.design-bold .sale-total .grand {background:var(--print-accent);color:white;padding:1mm}
+.paper.design-bold .ledger-table th {background:var(--print-accent);color:white}
+
+.paper.design-elegant .sale-header {text-align:center}
+.paper.design-elegant.invoice-sheet .sale-header .printed-logo {margin-inline:auto}
+.paper.design-elegant .sale-header h2,.paper.design-elegant .ledger-heading .shop-name {color:var(--print-accent);font-style:italic}
+.paper.design-elegant .sale-title {border-block:3px double var(--print-secondary);text-align:center;font-weight:600}
+.paper.design-elegant .sale-total {border-block:3px double var(--print-secondary)}
+.paper.design-elegant .ledger-heading {border-bottom:3px double var(--print-secondary)}
+.paper.design-elegant .ledger-table th {background:transparent;border-color:var(--print-secondary)}
+
+.paper.design-traditional .sale-header,.paper.design-traditional .ledger-heading {border:2px solid var(--print-accent);padding:2mm}
+.paper.design-traditional .sale-title {border:1px solid var(--print-accent);background:var(--print-secondary);margin-top:1mm}
+.paper.design-traditional .sale-total {border:1px solid var(--print-accent);padding:1mm}
+.paper.design-traditional .ledger-table th,.paper.design-traditional.invoice-sheet th {background:var(--print-secondary)}
+.paper.design-traditional .ledger-table td {border-inline:1px solid #d9d7dd}
+
+@media print {
+  #print-receipt .paper.invoice-sheet {width:auto;padding:0}
+  .paper-signatures,.invoice-barcode,.sale-total {break-inside:avoid}
+}

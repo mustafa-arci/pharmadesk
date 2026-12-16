@@ -1,5 +1,6 @@
 import base64
 import binascii
+import json
 import re
 import struct
 import zlib
@@ -26,18 +27,53 @@ def initialize(db):
         'Please keep this return note with the original invoice.','Powered by Pharmadesk')""")
 
 
-PRINT_OPTIONS = {"invoice_size":("50","80"),"ledger_size":("a4","a5"),"sale_template":("normal","doctor")}
+PRINT_SIZES = ("50","80","a4","a5")
+PRINT_STYLES = ("classic","bold","elegant","traditional")
+PRINT_VISIBILITY = ("logo","address","phone","barcode","signatures")
+PRINT_OPTIONS = {"invoice_size":PRINT_SIZES,"ledger_size":("a4","a5"),"sale_template":("normal","doctor")}
 
 
 def migrate_print_defaults(db):
     db.execute("""ALTER TABLE print_settings
         ADD COLUMN IF NOT EXISTS invoice_size TEXT NOT NULL DEFAULT '80',
         ADD COLUMN IF NOT EXISTS ledger_size TEXT NOT NULL DEFAULT 'a4',
-        ADD COLUMN IF NOT EXISTS sale_template TEXT NOT NULL DEFAULT 'normal'""")
+        ADD COLUMN IF NOT EXISTS sale_template TEXT NOT NULL DEFAULT 'normal',
+        ADD COLUMN IF NOT EXISTS layouts TEXT NOT NULL DEFAULT '{}'""")
 
 
 def print_defaults(db):
     return dict(db.execute("SELECT invoice_size,ledger_size,sale_template FROM print_settings WHERE id=1").fetchone())
+
+
+def print_layouts(db):
+    return json.loads(db.execute("SELECT layouts FROM print_settings WHERE id=1").fetchone()[0])
+
+
+def validated_layouts(layouts):
+    if not isinstance(layouts,dict) or set(layouts)-set(PRINT_SIZES):
+        raise ValueError("Choose a supported layout paper size.")
+    result={}
+    for size,layout in layouts.items():
+        if not isinstance(layout,dict):
+            raise ValueError("Choose valid layout settings.")
+        style=layout.get("style","classic")
+        scale=layout.get("scale",100)
+        font=layout.get("font","")
+        colors={key:layout.get(key,"") for key in ("primary","secondary")}
+        if style not in PRINT_STYLES or font not in ("","system","sans","serif","mono"):
+            raise ValueError("Choose an available print design and font.")
+        if type(scale) is not int or not 80<=scale<=125:
+            raise ValueError("Choose a print text scale from 80% to 125%.")
+        if any(not isinstance(value,str) or value and not re.fullmatch(r"#[0-9A-Fa-f]{6}",value) for value in colors.values()):
+            raise ValueError("Choose valid print colors.")
+        fields={key:layout.get(key,"") for key in ("title","footer","header","terms")}
+        if any(not isinstance(value,str) or len(value)>240 for value in fields.values()):
+            raise ValueError("Use up to 240 characters in each layout text field.")
+        show=layout.get("show",{})
+        if not isinstance(show,dict) or set(show)-set(PRINT_VISIBILITY) or any(type(value) is not bool for value in show.values()):
+            raise ValueError("Choose valid print visibility options.")
+        result[size]={"style":style,"scale":scale,"font":font,**colors,**fields,"show":show}
+    return result
 
 
 def get(db):
@@ -45,7 +81,7 @@ def get(db):
     return {"name":row["name"],"address":row["address"],"phone":row["phone"],
             "logo":PNG_PREFIX+base64.b64encode(row["logo"]).decode("ascii") if row["logo"] else None,
             "print_settings":dict(db.execute("""SELECT font,color,invoice_text,ledger_text,return_text,promotion,invoice_size,ledger_size,sale_template
-                                               FROM print_settings WHERE id=1""").fetchone())}
+                                               FROM print_settings WHERE id=1""").fetchone(),layouts=print_layouts(db))}
 
 
 def save_print_settings(db, data):
@@ -69,6 +105,8 @@ def save_print_settings(db, data):
     db.execute("""UPDATE print_settings SET font=?,color=?,invoice_text=?,ledger_text=?,return_text=?,promotion=?,
                  invoice_size=?,ledger_size=?,sale_template=? WHERE id=1""",
                (font,color,*fields,*(saved[key] for key in PRINT_OPTIONS)))
+    if "layouts" in data:
+        db.execute("UPDATE print_settings SET layouts=? WHERE id=1",(json.dumps(validated_layouts(data["layouts"])),))
     return 1
 
 

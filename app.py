@@ -39,7 +39,7 @@ def now():
     return datetime.now(PAKISTAN).isoformat(timespec="seconds")
 
 
-SCHEMA_VERSION = "postgres_schema_9"
+SCHEMA_VERSION = "postgres_schema_10"
 PRODUCT_MEDICINE_FIELDS = ("generic_name","strength","dosage_form","shelf_location")
 
 
@@ -71,6 +71,10 @@ def build_schema(db):
     """Create or upgrade the pharmacy tables in the connection's current schema (inside its transaction)."""
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
+        return
+    if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_9'").fetchone():
+        branding.migrate_print_defaults(db)
+        db.execute("INSERT INTO settings VALUES (?)",(SCHEMA_VERSION,))
         return
     if ready and db.execute("SELECT 1 FROM settings WHERE key='postgres_schema_8'").fetchone():
         migrate_exchange_and_print_defaults(db)
@@ -422,6 +426,7 @@ def staff_state(db, user, modules):
     result["user"] = user
     result["roles"] = accounts.ROLES
     result["print_defaults"] = branding.print_defaults(db)
+    result["print_designs"] = {size:layout["style"] for size,layout in branding.print_layouts(db).items()}
     result["can_approve_controlled"] = controlled.can_approve(db,user)
     group = accounts.staff_group(db,user["id"],role)
     bases = pricing.allowed_bases(role,group) if role == "admin" or (role == "sales" and (not group or "orders" in group["rights"])) else []

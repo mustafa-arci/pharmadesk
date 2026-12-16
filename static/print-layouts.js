@@ -1,7 +1,17 @@
+import {barcodeSvg} from '/barcode.js';
+
 export const paperSizes = {
   50:{label:'50 mm',width:50,height:126}, 80:{label:'80 mm',width:80,height:123},
   a5:{label:'A5',width:148,height:210}, a4:{label:'A4',width:210,height:297}
 };
+
+export const printDesigns = {
+  classic:{label:'Classic',primary:'#312e81',secondary:'#dce8e3'},
+  bold:{label:'Bold',primary:'#111827',secondary:'#f5bf51'},
+  elegant:{label:'Elegant',primary:'#7c2d12',secondary:'#caab75'},
+  traditional:{label:'Traditional',primary:'#0f665d',secondary:'#d7efeb'}
+};
+export const thermalSize = size => size==='50'||size==='80';
 
 const escapeText = value => String(value ?? '').replace(/[&<>"']/g, character =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
@@ -29,7 +39,7 @@ export function pageRule(size, height=paperSizes[size].height, margin=0) {
   return `@page {size: ${paperSizes[size].width}mm ${height}mm; margin: ${margin}mm;}`;
 }
 
-function invoice(data, size) {
+function invoice(data, size, layout) {
   const narrow = size==='50';
   const lines = data.items.map(item=>{
     const name = escapeText(item.name)+(item.batch?`<small class="item-unit">Batch ${escapeText(item.batch)}</small>`:'');
@@ -42,9 +52,13 @@ function invoice(data, size) {
     `<table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>${lines}</tbody></table>`;
   const payments = (data.payments || []).map(payment=>`<p><strong>${escapeText(payment.label)}</strong>
     ${escapeText(payment.value)}</p>`).join('');
-  const footer = data.originalInvoice?data.theme?.return_text:data.theme?.invoice_text;
+  const footer = layout.footer||(data.originalInvoice?data.theme?.return_text:data.theme?.invoice_text);
+  const title = data.doctorSlip||data.originalInvoice||data.contactLabel==='Supplier'?data.title:layout.title||data.title;
+  const code = layout.show?.barcode && data.reference ? barcodeSvg(data.reference) : '';
+  const signatures = !thermalSize(size)&&layout.show?.signatures ?
+    '<div class="paper-signatures"><span>Customer / recipient signature</span><span>Authorized signature</span></div>':'';
   return `<header class="sale-header">${printLogo(data)}<h2>${escapeText(data.shop)}</h2>${data.shopLines.map(line=>`<p>${escapeText(line)}</p>`).join('')}</header>
-    <div class="sale-title">${escapeText(data.title.toUpperCase())}</div>
+    <div class="sale-title">${escapeText(title.toUpperCase())}</div>
     <dl class="sale-meta">${field(data.originalInvoice?'Return note':'Invoice',data.reference)}
     ${data.originalInvoice?field('Original invoice',data.originalInvoice):''}${field('Date',data.date)}
     ${field(data.contactLabel,data.contact)}${field('Entered by',data.enteredBy || 'Unavailable')}</dl>
@@ -54,10 +68,12 @@ function invoice(data, size) {
     ${data.due!==undefined?`<div><span>Balance due</span><span>${money(data.due)}</span></div>`:''}</section>
     ${data.reason?`<p class="sale-payment"><strong>Reason</strong> ${escapeText(data.reason)}</p>`:''}
     ${payments?`<div class="sale-payment">${payments}</div>`:''}
-    <footer class="sale-footer"><p>${escapeText(footer ?? 'Please keep this invoice for your records.')}</p>${promotion(data)}</footer>`;
+    ${signatures}${code?`<div class="invoice-barcode">${code}</div>`:''}
+    <footer class="sale-footer"><p>${escapeText(footer ?? 'Please keep this invoice for your records.')}</p>
+    ${layout.terms?`<p>${escapeText(layout.terms)}</p>`:''}${promotion(data)}</footer>`;
 }
 
-function ledger(data) {
+function ledger(data, layout) {
   const rows = data.rows.map(row=>`<tr><td>${escapeText(row.date)}</td><td><strong>${escapeText(row.reference)}</strong>
     ${row.reference==='—'?'':`<small>Entered by ${escapeText(row.enteredBy || 'Unavailable')}</small>`}</td>
     <td>${escapeText(row.activity)}</td><td class="money">${row.charge?money(row.charge):'—'}</td>
@@ -74,16 +90,37 @@ function ledger(data) {
     <tbody>${rows || '<tr><td colspan="6">No transactions recorded.</td></tr>'}</tbody>
     <tfoot><tr><td colspan="3">Period totals</td><td class="money">${money(charges)}</td><td class="money">${money(payments)}</td><td class="money">${money(data.balance)}</td></tr></tfoot></table>
     <footer class="ledger-footer"><p>Printed ${escapeText(data.printDate)} · Prepared by ${escapeText(data.preparedBy)}</p>
-    <p>${escapeText(data.theme?.ledger_text ?? 'Contact the pharmacy if any invoice or payment needs correction.')}</p>${promotion(data)}</footer>`;
+    <p>${escapeText(layout.footer||(data.theme?.ledger_text ?? 'Contact the pharmacy if any invoice or payment needs correction.'))}</p>
+    ${layout.terms?`<p>${escapeText(layout.terms)}</p>`:''}${promotion(data)}</footer>`;
 }
 
 export function renderPrintLayout(paper, kind, size, data) {
   const dimensions=paperSizes[size];
-  const thermal=kind==='invoice';
-  paper.className='paper '+(thermal?'thermal '+(size==='50'?'narrow':'wide')+(data.doctorSlip?' doctor-slip':''):'ledger '+size);
+  const invoiceKind=kind==='invoice';
+  const thermal=invoiceKind&&thermalSize(size);
+  const layout=data.theme?.layouts?.[size]||{};
+  const savedDesign=printDesigns[layout.style]?layout.style:'classic';
+  const design=printDesigns[data.design]?data.design:savedDesign;
+  const useSavedColors=design===savedDesign;
+  const palette=printDesigns[design];
+  const color=(value,fallback)=>/^#[\da-f]{6}$/i.test(value||'')?value:fallback;
+  const accent=color(useSavedColors?layout.primary:null,design==='classic'&&useSavedColors?
+    color(data.theme?.color,'#24202c'):palette.primary);
+  const secondary=color(useSavedColors?layout.secondary:null,palette.secondary);
+  const baseFont=data.theme?.font||'system';
+  const font=layout.font||(design==='elegant'&&baseFont==='system'?'serif':baseFont);
+  const shopLines=data.shopAddress||data.shopPhone?
+    [...(layout.show?.address===false?[]:data.shopAddress||[]),...(layout.show?.phone===false?[]:[data.shopPhone])]:
+    [...(layout.show?.address===false?[]:data.shopLines.slice(0,-1)),...(layout.show?.phone===false?[]:data.shopLines.slice(-1))];
+  if (layout.header) shopLines.push(layout.header);
+  const content={...data,shopLines:shopLines.filter(Boolean),logo:layout.show?.logo===false?null:data.logo};
+  const sheet=thermal?'thermal '+(size==='50'?'narrow':'wide'):invoiceKind?'invoice-sheet '+size:'ledger '+size;
+  paper.className=`paper ${sheet} design-${design}${invoiceKind&&data.doctorSlip?' doctor-slip':''}`;
   paper.style.setProperty('--paper-width',dimensions.width+'mm');
   paper.style.setProperty('--paper-height',dimensions.height+'mm');
-  paper.style.setProperty('--print-font',fonts[data.theme?.font] || fonts.system);
-  paper.style.setProperty('--print-accent',/^#[\da-f]{6}$/i.test(data.theme?.color || '')?data.theme.color:'#24202c');
-  paper.innerHTML=thermal?invoice(data,size):ledger(data);
+  paper.style.setProperty('--print-font',fonts[font]||fonts.system);
+  paper.style.setProperty('--print-accent',accent);
+  paper.style.setProperty('--print-secondary',secondary);
+  paper.style.setProperty('--print-scale',(layout.scale||100)/100);
+  paper.innerHTML=invoiceKind?invoice(content,size,layout):ledger(content,layout);
 }

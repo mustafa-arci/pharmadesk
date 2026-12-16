@@ -1,4 +1,4 @@
-import {paperSizes,pageRule,renderPrintLayout,doseTimes,printMedicineDirections} from '/print-layouts.js';
+import {paperSizes,pageRule,renderPrintLayout,doseTimes,printMedicineDirections,printDesigns,thermalSize} from '/print-layouts.js';
 import {templates,templateKind,templateSizes,sampleTemplate} from '/print-samples.js';
 import {barcodeSvg} from '/barcode.js';
 
@@ -1715,6 +1715,7 @@ function orderDetails(id) {
         if (button?.value==='print') printReceipt(id);
       }):null,
     picking?'Mark ready for payment':order.exchange_from&&!amountToCollect?'Complete replacement':'Record payment',true);
+  if (printing) bindPrintOptions(preview=>printReceipt(id,preview));
   if (paying) dialog.querySelector('.modal-footer button[type="submit"]').insertAdjacentHTML('afterend',
     `<button class="btn" type="submit" value="print">${order.exchange_from&&!amountToCollect?'Complete & print':'Pay & print'}</button>`);
 }
@@ -1759,30 +1760,73 @@ function pickingBatches(order) {
   return `<div class="pick-list"><strong>${order.completed_at?'Dispensed batches':'Reserved batches'}</strong><ul>${rows}</ul></div>`;
 }
 
-const printSizes = {invoice:['80','50'],ledger:['a4','a5']};
+const printSizes = {invoice:['80','50','a4','a5'],ledger:['a4','a5']};
 const defaultPaper=kind=>data.print_defaults?.[`${kind}_size`]||printSizes[kind][0];
 const dateTime = stamp => `${dateLabel(stamp)} · ${timeLabel(stamp)}`;
 
-function printControls(kind, label, attributes='') {
-  return `<div class="print-controls"><label>Paper size<select name="paper_size" aria-label="Paper size">
-    ${printSizes[kind].map(size=>option(size,paperSizes[size].label,size===defaultPaper(kind))).join('')}</select></label>
-    ${btn(label,'print',attributes)}</div>`;
+function paperOptions(sizes, selected) {
+  return sizes.map(size=>option(size,paperSizes[size].label,size===selected)).join('');
 }
 
-async function printDocument(kind, payload) {
-  if (printPreparing) return;
+function designOptions(selected) {
+  return Object.entries(printDesigns).map(([key,design])=>option(key,design.label,key===selected)).join('');
+}
+
+function printControls(kind, label, attributes='', paperLabel='Paper size') {
+  const size=defaultPaper(kind);
+  return `<div class="print-controls live-print-options">
+    <label>${paperLabel}<select name="paper_size" aria-label="${paperLabel}">${paperOptions(printSizes[kind],size)}</select></label>
+    <label>Design<select name="print_design">${designOptions(data.print_designs?.[size]||'classic')}</select></label>
+    ${label?btn(label,'print',attributes,'primary'):''}</div>
+    ${label?`<details class="form-disclosure live-print-preview"><summary>Preview print</summary>
+      <div class="preview-stage"><article data-live-print-preview aria-label="Print preview"></article></div></details>`:''}`;
+}
+
+function fitPrintPreview(paper,size,stage) {
+  const width=paperSizes[size].width*96/25.4;
+  paper.style.setProperty('--zoom',Math.min(1,Math.max(.25,(stage.clientWidth-30)/width)));
+}
+
+function bindPrintOptions(preview) {
+  const form=dialog.querySelector('form');
+  const size=form.elements.paper_size;
+  if (!size) return;
+  const design=form.elements.print_design;
+  const details=form.querySelector('.live-print-preview');
+  function updatePreview() { if (details?.open) preview?.(true); }
+  size.addEventListener('change',()=>{
+    design.value=data.print_designs?.[size.value]||'classic';
+    updatePreview();
+  });
+  design.addEventListener('change',updatePreview);
+  details?.addEventListener('toggle',updatePreview);
+}
+
+async function printDocument(kind, payload, preview=false) {
+  if (!preview&&printPreparing) return;
   const control=dialog.querySelector('[name="paper_size"]');
+  const designControl=dialog.querySelector('[name="print_design"]');
   const button=dialog.querySelector('.print-controls button');
   const selection=control?.value;
+  const design=designControl?.value;
   const size=printSizes[kind].includes(selection)?selection:defaultPaper(kind);
   const output=document.querySelector('#print-receipt');
-  printPreparing=true;
-  if (button) button.disabled=true;
+  const target=preview?dialog.querySelector('[data-live-print-preview]'):null;
+  if (!preview) {
+    printPreparing=true;
+    if (button) button.disabled=true;
+  }
   try {
     const profile=await fetchPharmacyProfile();
     if (!profile || !control?.isConnected || !dialog.open) return;
+    if (preview) {
+      if (control.value!==selection||designControl?.value!==design) return;
+      renderPrintLayout(target,kind,size,{...payload,...printBranding(profile),design});
+      fitPrintPreview(target,size,target.parentElement);
+      return;
+    }
     const paper=document.createElement('article');
-    renderPrintLayout(paper,kind,size,{...payload,...printBranding(profile)});
+    renderPrintLayout(paper,kind,size,{...payload,...printBranding(profile),design});
     const logo=paper.querySelector('.printed-logo');
     if (logo) {
       try { await logo.decode(); }
@@ -1791,23 +1835,26 @@ async function printDocument(kind, payload) {
     if (!control.isConnected || !dialog.open) return;
     output.replaceChildren(paper);
     let height=paperSizes[size].height;
-    if (kind==='invoice') {
+    if (thermalSize(size)) {
       output.classList.add('print-measuring');
-      height=Math.max(height,Math.ceil(paper.getBoundingClientRect().height*25.4/96)+1);
+      height=Math.ceil(paper.getBoundingClientRect().height*25.4/96)+2;
       output.classList.remove('print-measuring');
     }
-    const margin=kind==='invoice'?0:size==='a5'?9:14;
+    const margin=thermalSize(size)?0:size==='a5'?9:14;
     document.querySelector('#live-paper-rule').textContent=pageRule(size,height,margin);
     window.print();
   } catch(error) {
-    toast(error.message);
+    if (target?.isConnected) target.textContent=error.message;
+    else if (!preview) toast(error.message);
   } finally {
-    printPreparing=false;
-    if (button) button.disabled=false;
+    if (!preview) {
+      printPreparing=false;
+      if (button) button.disabled=false;
+    }
   }
 }
 
-function printReceipt(id) {
+function printReceipt(id,preview=false) {
   const order=data.orders.find(item=>item.id===id&&['paid','credit'].includes(item.status));
   if (!order || (!canPay() && !canCreateSale())) return;
   const payments=[];
@@ -1834,10 +1881,10 @@ function printReceipt(id) {
     contactLabel:'Customer',contact:order.customer,enteredBy:order.entered_by,total:order.total,returned:order.returned,due:order.due,payments,
     items:order.lines.map(line=>({name:line.name,quantity:line.quantity,rate:line.price,amount:line.price*line.quantity,directions:line.directions,
       batch:order.batches.filter(batch=>batch.product_id===line.product_id).map(batch=>`${batch.lot} × ${batch.quantity}`).join(' · ')}))
-  });
+  },preview);
 }
 
-function printPurchase(id) {
+function printPurchase(id,preview=false) {
   const purchase=data.purchases.find(item=>item.id===id);
   if (!purchase || !isAdmin()) return;
   const payments=purchase.payments.map(payment=>({label:cash(payment.amount),value:paymentLabel(payment.method,payment.bank)||'Recorded payment'}));
@@ -1849,7 +1896,7 @@ function printPurchase(id) {
     title:'Purchase invoice',reference:purchase.invoice,date:dateTime(purchase.created),
     contactLabel:'Supplier',contact:purchase.supplier,enteredBy:purchase.entered_by,total:purchase.total,returned:purchase.returned,due:purchase.due,payments,
     items:purchase.lines.map(line=>({name:line.name,batch:line.lot,quantity:line.quantity,rate:line.cost,amount:line.line_total??line.cost*line.quantity}))
-  });
+  },preview);
 }
 
 async function showInvoiceReturns(kind,id) {
@@ -1882,12 +1929,12 @@ async function showInvoiceReturns(kind,id) {
       <div class="heading-actions">${available.length?btn(sale?'New sales return':'New purchase return','plus','id="start-return"','primary'):''}
         ${sale&&refund?btn('Use credit for replacement','cart','id="start-replacement"','primary'):''}
         ${refund?btn(sale?'Record customer refund':'Record supplier refund',null,'id="start-refund"'):''}</div>
-      ${notes?`<label>Return note paper size<select name="paper_size" aria-label="Return note paper size">
-        ${printSizes.invoice.map(size=>option(size,paperSizes[size].label,size===defaultPaper('invoice'))).join('')}</select></label>${notes}`:'<p>No returns recorded for this invoice.</p>'}
+      ${notes?`${printControls('invoice',null,'','Return note paper size')}${notes}`:'<p>No returns recorded for this invoice.</p>'}
       ${result.exchanges?.length?`<div class="inner-table">${table(['Replacement invoice','Credit used','Applied by'],
         result.exchanges.map(item=>`<tr><td>${orderNo(item.target_order_id)}</td><td>${cash(item.amount)}</td><td>${esc(item.staff_name)}</td></tr>`).join(''))}</div>`:''}
       ${refunds?`<div class="inner-table">${table(['Refund','Date','Recorded by','Method','Amount'],refunds)}</div>`:''}`,
       null,'',true);
+    bindPrintOptions();
     const back=()=>showInvoiceReturns(kind,id);
     dialog.querySelector('#start-return')?.addEventListener('click',()=>invoiceReturnForm(kind,id,result.invoice,available,back));
     dialog.querySelector('#start-replacement')?.addEventListener('click',()=>{
@@ -2245,6 +2292,7 @@ function purchaseDetails(id) {
     ${btn('Supplier ledger','receipt',action('contact-ledger',purchase.supplier_id))}`,
     purchase.due>0?()=>paymentForm('supplier',[{id,reference:purchase.invoice,entered_by:purchase.entered_by,due:purchase.due}],()=>purchaseDetails(id)):null,
     'Record payment',true);
+  bindPrintOptions(preview=>printPurchase(id,preview));
 }
 
 function contactForm(kind,id) {
@@ -2352,6 +2400,7 @@ async function showContactLedger(id) {
       ${printControls('ledger','Print ledger','id="print-contact-ledger"')}`,
       result.outstanding.length?()=>paymentForm(contact.kind,result.outstanding,()=>showContactLedger(id)):null,
       customer?'Record receipt':'Record payment',true);
+    bindPrintOptions(preview=>printContactLedger(contact,result,preview));
     dialog.querySelector('#print-contact-ledger').addEventListener('click',()=>printContactLedger(contact,result));
   } catch(error) {
     if (loading.isConnected) loading.textContent=error.message;
@@ -2366,7 +2415,7 @@ function ledgerActivity(entry,customer) {
 
 const ledgerIncreasesBalance = entry => ['invoice','refund','credit_applied'].includes(entry.type);
 
-function printContactLedger(contact,result) {
+function printContactLedger(contact,result,preview=false) {
   if (!isAdmin()) return;
   const customer=contact.kind==='customer';
   const title=customer?'Customer ledger':'Supplier ledger';
@@ -2384,7 +2433,7 @@ function printContactLedger(contact,result) {
   printDocument('ledger',{title,period,contact:contact.name,
     contactLines:[`${customer?'Customer':'Supplier'} ID ${contact.id}`,contact.phone,contact.address].filter(Boolean),
     balanceLabel:result.balance<0?'Credit balance':customer?'Receivable balance':'Payable balance',
-    chargeLabel:'Debits',creditLabel:'Credits',balance:result.balance,rows,printDate:dateLabel(data.today),preparedBy:data.user.name});
+    chargeLabel:'Debits',creditLabel:'Credits',balance:result.balance,rows,printDate:dateLabel(data.today),preparedBy:data.user.name},preview);
 }
 
 function paymentForm(kind, documents, after) {
@@ -2749,7 +2798,8 @@ function voucherForm() {
 
 function printBranding(profile) {
   const shopLines=[...profile.address.split(/\r?\n/),profile.phone].map(line=>line.trim()).filter(Boolean);
-  return {shop:profile.name,shopLines,logo:profile.logo,theme:profile.print_settings};
+  return {shop:profile.name,shopLines,shopAddress:profile.address.split(/\r?\n/).map(line=>line.trim()),shopPhone:profile.phone,
+    logo:profile.logo,theme:profile.print_settings};
 }
 
 async function loadPharmacySettings() {
@@ -2776,60 +2826,125 @@ function editPrintSettings() {
   const profile=pharmacyProfile;
   const settings=profile.print_settings;
   const fonts={system:'System default',sans:'Arial / Sans serif',serif:'Georgia / Serif',mono:'Courier / Monospace'};
-  modal('Edit print templates','Customize the approved layouts for invoices, return notes, and ledgers.',`
-    <div class="transaction-basics">
-      <label>Default invoice paper<select name="invoice_size">${printSizes.invoice.map(size=>option(size,paperSizes[size].label,size===settings.invoice_size)).join('')}</select></label>
-      <label>Default ledger paper<select name="ledger_size">${printSizes.ledger.map(size=>option(size,paperSizes[size].label,size===settings.ledger_size)).join('')}</select></label>
-      <label>Default sales template<select name="sale_template">${option('normal','Normal Slip',settings.sale_template==='normal')}${option('doctor','Doctor Slip',settings.sale_template==='doctor')}</select></label>
-    </div>
-    <div class="form-grid"><label>Print font<select name="font" aria-label="Print font">
-      ${Object.entries(fonts).map(([key,label])=>option(key,label,key===settings.font)).join('')}</select></label>
-    ${textField('color','Accent color',settings.color,'type="color" required')}</div>
-    ${textField('invoice_text','Invoice footer text',settings.invoice_text,'maxlength="240"')}
-    ${textField('return_text','Return note footer text',settings.return_text,'maxlength="240"')}
-    ${textField('ledger_text','Ledger footer text',settings.ledger_text,'maxlength="240"')}
-    ${textField('promotion','Software or company promotion',settings.promotion,'maxlength="240"')}
-    <p class="form-help">Leave a text field blank to omit it from printed documents.</p>
-    <details class="print-settings-preview">
-      <summary>Preview template</summary>
-      <div class="form-grid preview-controls">
-        <label>Template<select data-preview-template aria-label="Template">
-          ${Object.entries(templates).map(([key,label])=>option(key,label,key===(settings.sale_template==='doctor'?'doctor':'invoice'))).join('')}</select></label>
-        <label>Paper size<select data-preview-size aria-label="Preview paper size"></select></label>
+  const layoutSizes=['50','80','a4','a5'];
+  const visibility={logo:'Logo',address:'Address',phone:'Phone',barcode:'Invoice barcode',signatures:'Signature lines'};
+  const layouts=structuredClone(settings.layouts||{});
+  let tab='general';
+  let previewSize=settings.invoice_size;
+  modal('Edit print templates','Set the design for each paper size and check it against the live preview.',`
+    <div class="print-template-editor">
+      <div class="print-editor-fields">
+        <div class="tabs" aria-label="Template settings">
+          ${['general',...layoutSizes].map(size=>`<button type="button" data-paper-tab="${size}" aria-pressed="${size==='general'}">${size==='general'?'General':paperSizes[size].label}</button>`).join('')}
+        </div>
+        <div class="print-general">
+          <div class="form-grid">
+            <label>Default invoice paper<select name="invoice_size">${paperOptions(printSizes.invoice,settings.invoice_size)}</select></label>
+            <label>Default ledger paper<select name="ledger_size">${paperOptions(printSizes.ledger,settings.ledger_size)}</select></label>
+            <label>Default sales template<select name="sale_template">${option('normal','Normal Slip',settings.sale_template==='normal')}${option('doctor','Doctor Slip',settings.sale_template==='doctor')}</select></label>
+            <label>Print font<select name="font">${Object.entries(fonts).map(([key,label])=>option(key,label,key===settings.font)).join('')}</select></label>
+            ${textField('color','Accent color',settings.color,'type="color" required')}
+          </div>
+          ${textField('invoice_text','Invoice footer text',settings.invoice_text,'maxlength="240"')}
+          ${textField('return_text','Return note footer text',settings.return_text,'maxlength="240"')}
+          ${textField('ledger_text','Ledger footer text',settings.ledger_text,'maxlength="240"')}
+          ${textField('promotion','Software or company promotion',settings.promotion,'maxlength="240"')}
+        </div>
+        <div class="print-size-editor" hidden></div>
       </div>
-      <p class="form-help">Sample transactions with your saved pharmacy details and current template edits.</p>
-      <div class="preview-stage"><article data-preview-paper aria-label="Template preview"></article></div>
-    </details>`,
-    form=>submit('print-settings',formData(form),'Print templates updated.',loadPharmacySettings),'Save print settings',true);
+      <section class="print-editor-preview" aria-label="Print preview">
+        <div class="form-grid preview-controls">
+          <label>Template<select data-preview-template aria-label="Template">
+            ${Object.entries(templates).map(([key,label])=>option(key,label,key===(settings.sale_template==='doctor'?'doctor':'invoice'))).join('')}</select></label>
+          <label>Paper size<select data-preview-size aria-label="Preview paper size"></select></label>
+        </div>
+        <div class="preview-stage"><article data-preview-paper aria-label="Template preview"></article></div>
+      </section>
+    </div>`,
+    form=>submit('print-settings',{...formData(form),layouts},'Print templates updated.',loadPharmacySettings),'Save print settings',true);
+  dialog.querySelector('.print-template-editor').closest('form').classList.add('print-editor-form');
   const form=dialog.querySelector('form');
-  const disclosure=form.querySelector('.print-settings-preview');
+  const general=form.querySelector('.print-general');
+  const editor=form.querySelector('.print-size-editor');
   const type=form.querySelector('[data-preview-template]');
-  const paperSize=form.querySelector('[data-preview-size]');
-  const stage=form.querySelector('.preview-stage');
+  const sizeControl=form.querySelector('[data-preview-size]');
   const paper=form.querySelector('[data-preview-paper]');
-  function fitPaper() {
-    if (!disclosure.open) return;
-    const pixels=paperSizes[paperSize.value].width*96/25.4;
-    paper.style.setProperty('--zoom',Math.min(1,Math.max(0.25,(stage.clientWidth-24)/pixels)));
+  const stage=paper.parentElement;
+  function renderSizeEditor() {
+    const layout=layouts[tab]||{};
+    const style=layout.style||'classic';
+    const palette=printDesigns[style];
+    editor.innerHTML=`
+      <fieldset><legend>Design for ${paperSizes[tab].label}</legend><div class="print-design-cards">
+        ${Object.entries(printDesigns).map(([key,design])=>`<button type="button" class="btn" data-design-card="${key}" aria-pressed="${key===style}">
+          <span class="design-swatch" style="--swatch:${design.primary};--swatch-accent:${design.secondary}"></span>${design.label}</button>`).join('')}
+      </div></fieldset>
+      <div class="form-grid">
+        <label>Primary color<input data-print-field="primary" type="color" value="${esc(layout.primary||palette.primary)}"></label>
+        <label>Secondary color<input data-print-field="secondary" type="color" value="${esc(layout.secondary||palette.secondary)}"></label>
+        <label>Paper font<select data-print-field="font">${option('','Use general font',!layout.font)}
+          ${Object.entries(fonts).map(([key,label])=>option(key,label,key===layout.font)).join('')}</select></label>
+        <label>Text size (%)<input data-print-field="scale" type="number" min="80" max="125" value="${layout.scale||100}" required></label>
+      </div>
+      ${[['title','Sales invoice title'],['header','Extra header line'],['footer','Footer for this size'],['terms','Terms or additional note']]
+        .map(([key,label])=>`<label>${label}<input data-print-field="${key}" value="${esc(layout[key]||'')}" maxlength="240"></label>`).join('')}
+      <fieldset><legend>Show on print</legend><div class="form-grid">
+        ${Object.entries(visibility).filter(([key])=>key!=='signatures'||!thermalSize(tab)).map(([key,label])=>
+          `<label class="return-restock"><input type="checkbox" data-print-show="${key}" ${(layout.show?.[key]??['logo','address','phone'].includes(key))?'checked':''}> ${label}</label>`).join('')}
+      </div></fieldset>`;
   }
   function paintPreview() {
-    const template=type.value;
-    const sizes=templateSizes(template);
-    const preferred=form.elements[`${templateKind(template)}_size`].value;
-    const selected=sizes.includes(paperSize.value)?paperSize.value:preferred;
-    if (paperSize.value!==selected || paperSize.options.length===0) {
-      paperSize.innerHTML=sizes.map(size=>option(size,paperSizes[size].label,size===selected)).join('');
-    }
-    if (!disclosure.open) return;
-    const theme=formData(form);
-    renderPrintLayout(paper,templateKind(template),selected,{...sampleTemplate(template),...printBranding(profile),theme});
-    fitPaper();
+    let sizes=templateSizes(type.value);
+    if (!sizes.includes(previewSize)) previewSize=templateKind(type.value)==='ledger'?form.elements.ledger_size.value:form.elements.invoice_size.value;
+    sizeControl.innerHTML=paperOptions(sizes,previewSize);
+    const theme={...formData(form),layouts};
+    renderPrintLayout(paper,templateKind(type.value),previewSize,{...sampleTemplate(type.value),...printBranding(profile),theme});
+    fitPrintPreview(paper,previewSize,stage);
   }
-  disclosure.addEventListener('toggle',paintPreview);
-  form.addEventListener('input',event=>{if (event.target.name) paintPreview();});
+  form.querySelectorAll('[data-paper-tab]').forEach(button=>button.addEventListener('click',()=>{
+    tab=button.dataset.paperTab;
+    for (const sibling of form.querySelectorAll('[data-paper-tab]')) sibling.setAttribute('aria-pressed',String(sibling===button));
+    general.hidden=tab!=='general';
+    editor.hidden=tab==='general';
+    if (tab!=='general') {
+      previewSize=tab;
+      if (!templateSizes(type.value).includes(tab)) type.value=form.elements.sale_template.value==='doctor'?'doctor':'invoice';
+      renderSizeEditor();
+    } else {
+      editor.replaceChildren();
+    }
+    paintPreview();
+  }));
+  form.addEventListener('input',event=>{
+    const input=event.target;
+    if (input===sizeControl) previewSize=input.value;
+    if (input.name==='invoice_size'||input.name==='ledger_size') {
+      previewSize=input.value;
+      if (input.name==='ledger_size') type.value='customer';
+      else if (templateKind(type.value)==='ledger') type.value=form.elements.sale_template.value==='doctor'?'doctor':'invoice';
+    }
+    if (input.name==='sale_template') type.value=input.value==='doctor'?'doctor':'invoice';
+    if (input.dataset.printField||input.dataset.printShow) {
+      if (!input.validity.valid) return;
+      const layout=layouts[tab]||={};
+      const field=input.dataset.printField;
+      if (field) layout[field]=field==='scale'?Number(input.value):input.value;
+      else (layout.show||={})[input.dataset.printShow]=input.checked;
+    }
+    paintPreview();
+  });
+  editor.addEventListener('click',event=>{
+    const card=event.target.closest('[data-design-card]');
+    if (!card) return;
+    const style=card.dataset.designCard;
+    const {primary,secondary}=printDesigns[style];
+    Object.assign(layouts[tab]||={},{style,primary,secondary});
+    renderSizeEditor();
+    editor.querySelector(`[data-design-card="${style}"]`)?.focus();
+    paintPreview();
+  });
   type.addEventListener('change',paintPreview);
-  paperSize.addEventListener('change',paintPreview);
-  const observer=new ResizeObserver(fitPaper);
+  const observer=new ResizeObserver(()=>fitPrintPreview(paper,previewSize,stage));
   observer.observe(stage);
   dialog.addEventListener('close',()=>observer.disconnect(),{once:true});
   paintPreview();

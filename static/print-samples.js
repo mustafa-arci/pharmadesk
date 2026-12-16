@@ -6,7 +6,7 @@ export const templates = {
 export const templateKind = template => ['customer','supplier'].includes(template)?'ledger':'invoice';
 
 export function templateSizes(template) {
-  return templateKind(template)==='ledger'?['a4','a5']:['80','50'];
+  return templateKind(template)==='ledger'?['a4','a5']:['80','50','a4','a5'];
 }
 
 const shop={shop:'Your Pharmacy',shopLines:['Main Market, Lahore','0300 0000000']};
