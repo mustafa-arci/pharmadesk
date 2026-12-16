@@ -1254,41 +1254,148 @@ function setupProductPicker(lines,products,lookup,choose) {
       choose(input,product,scan);
     }
   });
+  return open;
 }
 
-function orderForm(productId) {
-  const available = data.products.filter(p=>p.available>0);
-  const customers = data.contacts.filter(c=>c.kind==='customer');
-  const bases = data.sale_price_bases||[];
-  modal('New sale','Add medicines, then send the order to the stockroom.',`
+function orderForm(productId, lastOrder) {
+  const available=data.products.filter(product=>product.available>0);
+  const customers=data.contacts.filter(contact=>contact.kind==='customer');
+  const bases=data.sale_price_bases||[];
+  const cart=new Map();
+  modal('New sale','Search for a medicine or scan its barcode.',`
+    ${lastOrder?`<div class="sale-sent" role="status"><span><strong>${orderNo(lastOrder)}</strong> sent to the stockroom.</span>
+      ${btn('View order',null,action('order',lastOrder),'small')}</div>`:''}
+    <div class="sale-search">${productInput()}
+      ${btn('Browse medicines',null,action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}</div>
+    <section class="sale-cart" aria-labelledby="sale-items-heading">
+      <div class="transaction-section-head"><h3 id="sale-items-heading">Medicines in this sale</h3><span id="sale-count" class="form-help"></span></div>
+      <p class="empty sale-empty">Choose a medicine from the search results to add it.</p>
+      <div id="lines"></div><span class="sr-only" id="cart-status" role="status"></span>
+    </section>
     <div class="transaction-basics">
-      <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(c=>option(c.id,c.name)).join('')}</select></label>
+      <label>Customer<select name="customer_id">${option('','Walk-in customer')}${customers.map(contact=>option(contact.id,contact.name)).join('')}</select></label>
       <label>Slip format<select name="slip_type">${option('normal','Normal Slip')}${option('doctor','Doctor Slip')}</select></label>
       ${bases.length>1?`<label>Pricing method<select name="price_basis">${bases.map(basis=>option(basis.key,basis.label)).join('')}</select></label>`:''}
     </div>
-    <section class="transaction-section" aria-labelledby="sale-items-heading">
-      <div class="transaction-section-head"><h3 id="sale-items-heading">Medicines</h3><p class="form-help">Type a name or scan a barcode.</p></div>
-      <div id="lines"></div><div class="heading-actions">${btn('Add item','plus',action('add-line')+' aria-keyshortcuts="Control+I Meta+I"','small')}</div>
-    </section>
-    <details class="form-disclosure" id="sale-options"><summary>Sale options <small>Sale type, ${data.discount_limit?'discount and ':''}stockroom note</small></summary>
+    <details class="form-disclosure"><summary>Sale options <small>Sale type, ${data.discount_limit?'discount and ':''}stockroom note</small></summary>
       <div class="form-disclosure-body"><div class="form-grid">
       <label>Sale module<select name="sale_channel">${option('cash_sale','Cash Sale')}${option('point_of_sale','Point of Sale')}</select></label>
       ${data.discount_limit?textField('discount','Sale discount (%)',0,`type="number" min="0" max="${data.discount_limit/100}" step="0.01"`):''}</div>
       ${textField('notes','Stockroom note','','maxlength="250"')}</div></details>
     <div class="order-total transaction-total">Order total <strong id="line-total">Rs 0</strong></div>`,form=>{
-      const lines = readSaleLines(available);
-      if (!lines) return;
+      if (picker.value.trim()||!cart.size) {
+        picker.setCustomValidity(cart.size?'Select a medicine from the results or clear your search.':'Add a medicine before sending the sale.');
+        picker.reportValidity();
+        return;
+      }
       const fields=formData(form);
-      const basis=fields.price_basis||bases[0]?.key||'sale_1';
-      for (const line of lines) line.quoted_price=available.find(product=>product.id===line.product_id)?.sale_prices?.[basis];
-      submit('orders',{...fields,price_basis:basis,lines},'Order sent to the stockroom.',result=>{
-        salesTab='picking';
-        navigate('sales');
-        orderDetails(result.id);
+      const price_basis=basis();
+      const lines=[...cart.values()].map(({product,row})=>{
+        const directions=row.querySelector('.dose-fields:not(:disabled)');
+        return {product_id:product.id,quantity:row.querySelector('[name="quantity"]').value,quoted_price:product.sale_prices?.[price_basis],
+          ...(directions?{directions:Object.fromEntries([...directions.querySelectorAll('input')].map(input=>[input.name,input.value]))}:{})};
       });
+      submit('orders',{...fields,price_basis,lines},'Order sent to the stockroom.',result=>orderForm(undefined,result.id));
     },'Send to stockroom',true);
-  configureLines(false,available,productId);
-  dialog.querySelector('.product-picker')?.focus();
+  const form=dialog.querySelector('form');
+  const search=form.querySelector('.sale-search');
+  const picker=search.querySelector('.product-picker');
+  const rows=form.querySelector('#lines');
+  const slip=form.elements.slip_type;
+  const announce=message=>{form.querySelector('#cart-status').textContent=message;};
+  const basis=()=>form.elements.price_basis?.value||bases[0]?.key||'sale_1';
+
+  function update() {
+    let total=0;
+    const doctor=slip.value==='doctor';
+    const discount=Math.round(Number(form.elements.discount?.value||0)*100);
+    for (const {product,row} of cart.values()) {
+      const directions=row.querySelector('.dose-fields');
+      directions.hidden=directions.disabled=!doctor;
+      const quantity=row.querySelector('[name="quantity"]');
+      const price=product.sale_prices?.[basis()];
+      quantity.setCustomValidity(price===undefined?'The selected pricing method is unavailable for this medicine.':'');
+      const net=price===undefined?0:Number(quantity.value)*(price-Math.floor((price*discount+5000)/10000));
+      row.querySelector('.sale-line-amount').textContent=price===undefined?'Price unavailable':cash(net);
+      total+=net;
+    }
+    form.querySelector('.sale-empty').hidden=cart.size>0;
+    form.querySelector('#sale-count').textContent=cart.size?fmt.format(cart.size)+' '+(cart.size===1?'medicine':'medicines'):'';
+    form.querySelector('#line-total').textContent=cash(total);
+  }
+
+  function add(input,product,scan) {
+    let entry=cart.get(product.id);
+    if (!entry) {
+      if (cart.size>=100) {
+        input.setCustomValidity('A sale can include up to 100 medicines.');
+        input.reportValidity();
+        return;
+      }
+      rows.insertAdjacentHTML('beforeend',`<div class="line-item sale-line" data-product-id="${product.id}">
+        <div class="sale-medicine"><strong>${esc(product.name)}</strong><small class="cell-sub">${esc(product.sku)} · ${fmt.format(product.available)} ${esc(product.unit)} available</small></div>
+        ${textField('quantity','Quantity',1,`type="number" min="1" max="${Math.min(product.available,10000000)}" required`)}
+        <div class="line-amount"><small>Amount</small><span class="sale-line-amount"></span></div>
+        <button type="button" class="icon-btn remove-line" aria-label="Remove ${esc(product.name)}">${icon('close',17)}</button>
+        ${saleDoseFields()}</div>`);
+      entry={product,row:rows.lastElementChild};
+      cart.set(product.id,entry);
+    } else {
+      const quantity=entry.row.querySelector('[name="quantity"]');
+      if (Number(quantity.value)>=Number(quantity.max)) {
+        input.setCustomValidity(`${product.name} has ${fmt.format(product.available)} available.`);
+        input.reportValidity();
+        return;
+      }
+      quantity.value=Number(quantity.value)+1;
+    }
+    input.value='';
+    input.setCustomValidity('');
+    if (view) view.disabled=true;
+    update();
+    const quantity=entry.row.querySelector('[name="quantity"]');
+    announce(`${product.name}, quantity ${quantity.value}.`);
+    if (scan&&slip.value!=='doctor') input.focus();
+    else { quantity.focus(); quantity.select(); }
+  }
+
+  const showProducts=setupProductPicker(search,available,productLookup(available),add);
+  form.querySelector('[data-action="add-line"]').addEventListener('click',()=>{
+    picker.focus();
+    showProducts(picker);
+  });
+  form.addEventListener('input',event=>{
+    if (event.target===picker) picker.setCustomValidity('');
+    update();
+  });
+  rows.addEventListener('keydown',event=>{
+    if (event.key!=='Enter'||event.ctrlKey||event.altKey||event.metaKey||event.isComposing||event.target.tagName!=='INPUT') return;
+    event.preventDefault();
+    if (!event.target.reportValidity()) return;
+    const inputs=[...event.target.closest('.sale-line').querySelectorAll('input:not(:disabled)')];
+    (inputs[inputs.indexOf(event.target)+1]||picker).focus();
+  });
+  rows.addEventListener('click',event=>{
+    const remove=event.target.closest('.remove-line');
+    if (!remove) return;
+    const row=remove.closest('.sale-line');
+    cart.delete(Number(row.dataset.productId));
+    row.remove();
+    update();
+    picker.focus();
+  });
+  const view=form.querySelector('.sale-sent button');
+  form.addEventListener('input',()=>{if (view) view.disabled=true;},{once:true});
+  const initial=available.find(product=>product.id===productId);
+  if (initial) add(picker,initial,false);
+  else { update(); picker.focus(); }
+}
+
+function saleDoseFields() {
+  return `<fieldset class="dose-fields" hidden disabled><legend>Prescribed directions</legend><div class="dose-inputs">
+    ${Object.entries(doseTimes).map(([key,label])=>textField(key,label,'','type="number" inputmode="decimal" min="0" max="999" step="0.01"')).join('')}
+    ${textField('note','Instructions or duration (optional)','','maxlength="250"')}</div>
+    <small class="form-help">Enter the prescribed quantities. Use 0 for a skipped time, or leave all three blank.</small></fieldset>`;
 }
 
 function purchaseForm(productId,draft) {
@@ -1368,8 +1475,7 @@ function readSaleLines(products,purchase=false) {
   const lines = [];
   const lookup=productLookup(products);
   const rows = [...dialog.querySelectorAll('.line-item')];
-  const filled = rows.filter(row=>row.querySelector('.product-picker').value.trim()||
-    [...row.querySelectorAll('.dose-fields:not(:disabled) input')].some(input=>input.value.trim()));
+  const filled = rows.filter(row=>row.querySelector('.product-picker').value.trim());
   for (const row of filled.length?filled:rows) {
     const input = row.querySelector('.product-picker');
     const product = lookup(input);
@@ -1383,8 +1489,6 @@ function readSaleLines(products,purchase=false) {
       for (const key of purchaseFields) line[key]=row.querySelector(`[name="${key}"]`).value;
       if (line.purchase_unit==='pack') line.pack_size=product.pack_size??1;
     }
-    const dose=row.querySelector('.dose-fields:not(:disabled)');
-    if (dose) line.directions=Object.fromEntries([...dose.querySelectorAll('input')].map(input=>[input.name,input.value]));
     lines.push(line);
   }
   return lines;
@@ -1393,15 +1497,14 @@ function readSaleLines(products,purchase=false) {
 const purchaseFields=['lot','expiry','cost','purchase_unit','bonus','discount_kind','discount','gst','advance_tax'];
 const purchaseDefaults={purchase_unit:'unit',bonus:0,discount_kind:'amount',discount:0,gst:0,advance_tax:0};
 
-function configureLines(purchase,products,productId,draftLines,openReturn=false) {
+function configureLines(purchase,products,productId,draftLines) {
   const lines = dialog.querySelector('#lines');
-  const slipFormat=dialog.querySelector('[name="slip_type"]');
   const lookup=productLookup(products);
   const entry = `<div class="line-item ${purchase?'purchase-line':''}">
       ${productInput()}${purchase?`<label class="purchase-unit">Buy by<select name="purchase_unit">${option('unit','Units')}${option('pack','Packs')}</select></label>`:''}
       ${textField('quantity','Quantity',1,'type="number" min="1" max="10000000" required')}
       ${purchase?textField('lot','Batch number','','required maxlength="250"')+textField('expiry','Expiry','','type="date" required min="'+data.today+'"')+textField('cost','<span class="purchase-cost-label">Unit cost (Rs)</span>','','type="number" min="0" step="0.01" required'):
-      openReturn?textField('refund_price','Refund per unit (Rs)','','type="number" min="0.01" step="0.01"'):'<div class="line-amount"><small>Amount</small><span>Rs 0</span></div>'}
+      textField('refund_price','Refund per unit (Rs)','','type="number" min="0.01" step="0.01"')}
       <button type="button" class="icon-btn remove-line" aria-label="Remove item">${icon('close',17)}</button>
       ${purchase?`<details class="form-disclosure purchase-extras"><summary>Bonus, discount and tax <small></small></summary><div class="purchase-terms">
       ${textField('bonus','Bonus quantity',0,'type="number" min="0" step="1"')}
@@ -1411,28 +1514,14 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
       ${textField('advance_tax','Advance tax (%)',0,'type="number" min="0" max="100" step="0.01"')}
       </div><p class="form-help">Enter bonus in the selected unit or pack. Taxes apply after the discount.</p></details>
       <small class="cell-sub purchase-line-summary" aria-live="polite"></small>`:''}
-      ${slipFormat?`<fieldset class="dose-fields" hidden disabled><legend>Prescribed directions</legend><div class="dose-inputs">
-      ${Object.entries(doseTimes).map(([key,label])=>textField(key,label,'','type="number" inputmode="decimal" min="0" max="999" step="0.01"')).join('')}
-      ${textField('note','Instructions or duration (optional)','','maxlength="250"')}</div>
-      <small class="form-help">Enter the prescribed quantities. Use 0 for a skipped time, or leave all three blank.</small></fieldset>`:''}</div>`;
+      </div>`;
   function update() {
     const rows = [...lines.querySelectorAll('.line-item')];
-    const basis=dialog.querySelector('[name="price_basis"]')?.value||data.sale_price_bases?.[0]?.key||'sale_1';
     let total = 0;
     for (const row of rows) {
-      const directions=row.querySelector('.dose-fields');
-      if (directions) directions.hidden=directions.disabled=slipFormat.value!=='doctor';
-      const picker=row.querySelector('.product-picker');
-      const product = lookup(picker);
-      const count = Number(row.querySelector('[name="quantity"]').value);
-      const base=product?.sale_prices?.[basis];
-      const missing=!purchase&&!openReturn&&product&&base===undefined;
-      if (!purchase&&!openReturn) picker.setCustomValidity(missing?'The selected pricing method is unavailable for this item.':'');
-      const listPrice=base??0;
-      const discount=purchase||openReturn?0:Number(dialog.querySelector('[name="discount"]')?.value||0);
-      const price = purchase ? Math.round(Number(row.querySelector('[name="cost"]').value)*100) : openReturn?
-        Math.round(Number(row.querySelector('[name="refund_price"]').value)*100) :
-        listPrice-Math.floor((listPrice*Math.round(discount*100)+5000)/10000);
+      const product=lookup(row.querySelector('.product-picker'));
+      const count=Number(row.querySelector('[name="quantity"]').value);
+      const price=Math.round(Number(row.querySelector(purchase?'[name="cost"]':'[name="refund_price"]').value)*100);
       const gross=price*count;
       if (purchase) {
         const value=key=>row.querySelector(`[name="${key}"]`).value;
@@ -1461,8 +1550,6 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
         if (summary.textContent!==summaryText) summary.textContent=summaryText;
       } else {
         total+=gross;
-        const amount=row.querySelector('.line-amount span');
-        if (amount) amount.textContent=missing?'Price unavailable':cash(gross);
       }
       row.querySelector('.remove-line').disabled = rows.length===1;
     }
@@ -1492,36 +1579,21 @@ function configureLines(purchase,products,productId,draftLines,openReturn=false)
   dialog.querySelector('[data-action="add-line"]').addEventListener('click',()=>nextLine());
   lines.addEventListener('input',event=>{event.target.setCustomValidity('');update();});
   lines.addEventListener('change',update);
-  slipFormat?.addEventListener('change',update);
-  if (!purchase) dialog.querySelector('[name="discount"]')?.addEventListener('input',update);
-  if (!purchase) dialog.querySelector('[name="price_basis"]')?.addEventListener('change',update);
-  function chooseProduct(input,product,scan) {
-    const row = input.closest('.line-item');
-    const existing = scan&&[...lines.children].find(other=>other!==row&&lookup(other.querySelector('.product-picker'))?.id===product.id);
-    if (existing&&!purchase&&!openReturn&&slipFormat?.value!=='doctor') {
-      const quantity = existing.querySelector('[name="quantity"]');
-      quantity.value = Number(quantity.value||0)+1;
-      input.value = '';
-      update();
-      return;
-    }
+  function chooseProduct(input,product) {
+    const row=input.closest('.line-item');
     input.value=productLabel(product);
-    if (openReturn&&!row.querySelector('[name="refund_price"]').value) row.querySelector('[name="refund_price"]').value=product.price/100;
-    if (scan&&!purchase&&!openReturn&&slipFormat?.value!=='doctor') nextLine(row);
-    else {
-      const quantity=row.querySelector('[name="quantity"]');
-      quantity.focus();
-      quantity.select();
-      update();
-    }
+    if (!purchase&&!row.querySelector('[name="refund_price"]').value) row.querySelector('[name="refund_price"]').value=product.price/100;
+    const quantity=row.querySelector('[name="quantity"]');
+    quantity.focus();
+    quantity.select();
+    update();
   }
   setupProductPicker(lines,products,lookup,chooseProduct);
   lines.addEventListener('keydown',event=>{
     const field=event.target;
     if (event.defaultPrevented||event.key!=='Enter'||event.ctrlKey||event.metaKey||event.altKey||field.tagName!=='INPUT') return;
     const row=field.closest('.line-item');
-    const steps=purchase?['quantity','lot','expiry','cost']:openReturn?['quantity','refund_price']:
-      ['quantity',...(slipFormat?.value==='doctor'?[...Object.keys(doseTimes),'note']:[])];
+    const steps=purchase?['quantity','lot','expiry','cost']:['quantity','refund_price'];
     const index=steps.indexOf(field.name);
     if (index<0) return;
     event.preventDefault();
@@ -1804,7 +1876,7 @@ function openSaleReturnForm() {
       for (const [index,line] of lines.entries()) line.price=rows[index].querySelector('[name="refund_price"]').value;
       submit('open-sale-returns',{...formData(form),lines,request_key},'Open cash return recorded.',openSaleReturns);
     },'Record cash refund',true);
-  configureLines(false,products,undefined,undefined,true);
+  configureLines(false,products);
 }
 
 function invoiceRefundForm(kind,invoiceId,reference,refund,back) {
@@ -1871,74 +1943,107 @@ function productForm(id,afterSave,onBack) {
 
 function bulkProducts() {
   const columns='name,sku,category,unit,price,reorder,batch,expiry,quantity,cost';
-  let validated=null;
-  modal('Bulk add products','Upload a CSV file or paste its contents to review products before adding them.',`
+  let validated=false;
+  let workbook=null;
+  let loadingFile=false;
+  modal('Bulk add products','Upload a file, review the rows, then import.',`
     <div class="import-guide">
-      <a class="btn small" href="data:text/csv;charset=utf-8,${encodeURIComponent(columns+'\r\n')}" download="pharmadesk-product-template.csv">Download CSV template</a>
-      <p>Required columns are name, SKU, category, unit and price in PKR. Leave a SKU blank to generate a barcode. A blank reorder level defaults to 10.</p>
-      <p>For opening stock, enter batch, expiry in YYYY-MM-DD format, quantity and unit cost in PKR. Each SKU can appear once.</p>
+      <div class="heading-actions">
+        <a class="btn small" href="/pharmadesk-product-template.xlsx" download>Download Excel template</a>
+        <a class="btn small" href="/pharmadesk-product-template.csv" download>Download CSV template</a>
+      </div>
+      <p>Enter one product per row. Leave SKU blank to generate a barcode. A blank reorder level defaults to 10.</p>
+      <p>For opening stock, fill in batch, expiry (YYYY-MM-DD), quantity and unit cost in PKR.</p>
     </div>
-    <label>CSV file<input name="file" type="file" accept=".csv,text/csv"></label>
-    <label>CSV text<textarea name="csv" rows="5" wrap="off" spellcheck="false" required placeholder="${columns}"></textarea></label>
+    <label>Excel or CSV file<input name="file" type="file" accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></label>
+    <details class="form-disclosure"><summary>Paste CSV text</summary><div class="form-disclosure-body">
+      <label>CSV text<textarea name="csv" rows="5" wrap="off" spellcheck="false" placeholder="${columns}"></textarea></label></div></details>
     <div id="import-result" aria-live="polite"></div>`,async form=>{
-      if (requestInProgress) return;
-      const text=form.elements.csv.value;
-      const importing=validated===text;
-      const error=dialog.querySelector('.form-error');
+      if (requestInProgress||loadingFile) return;
+      const importing=validated;
+      const error=form.querySelector('.form-error');
       const button=form.querySelector('[type="submit"]');
       const file=form.elements.file;
-      requestInProgress=true;
+      const source=form.elements.csv;
       error.textContent='';
+      if (!workbook&&!source.value.trim()) {
+        error.textContent='Choose an Excel or CSV file, or paste CSV text.';
+        error.focus();
+        return;
+      }
+      requestInProgress=true;
       button.disabled=true;
       file.disabled=true;
-      form.elements.csv.readOnly=true;
+      source.readOnly=true;
       try {
-        const result=await post('product-import',{mode:importing?'import':'preview',csv:text});
+        const payload=workbook?{xlsx:workbook}:{csv:source.value};
+        const result=await post('product-import',{mode:importing?'import':'preview',...payload});
         if (importing) {
           dialog.close();
           toast(`${result.count.toLocaleString()} ${result.count===1?'product':'products'} added.`);
           await refresh();
         } else {
           showImportResult(result);
-          validated=result.issue_count?null:text;
-          button.textContent=validated===null?'Validate CSV':`Import ${result.count.toLocaleString()} ${result.count===1?'product':'products'}`;
+          validated=!result.issue_count;
+          button.textContent=validated?`Import ${result.count.toLocaleString()} ${result.count===1?'product':'products'}`:'Review products';
         }
       } catch (problem) {
         if (problem.status===401) await loadSession();
         else {
-          error.textContent=problem.message;
           if (problem.details?.issues && dialog.open) showImportResult(problem.details);
-          validated=null;
-          button.textContent='Validate CSV';
+          validated=false;
+          button.textContent='Review products';
+          error.textContent=problem.message;
+          error.focus();
         }
       } finally {
         requestInProgress=false;
         button.disabled=false;
         file.disabled=false;
-        form.elements.csv.readOnly=false;
+        source.readOnly=false;
       }
-    },'Validate CSV',true);
+    },'Review products',true);
   const form=dialog.querySelector('form');
   const source=form.elements.csv;
   const fileInput=form.elements.file;
+  const button=form.querySelector('[type="submit"]');
   function resetPreview() {
-    validated=null;
+    validated=false;
+    workbook=null;
     form.querySelector('#import-result').replaceChildren();
     form.querySelector('.form-error').textContent='';
-    form.querySelector('[type="submit"]').textContent='Validate CSV';
+    button.textContent='Review products';
   }
-  source.addEventListener('input',resetPreview);
+  source.addEventListener('input',()=>{
+    fileInput.value='';
+    loadingFile=false;
+    button.disabled=false;
+    resetPreview();
+  });
   fileInput.addEventListener('change',async ()=>{
     const file=fileInput.files[0];
-    if (!file) return;
     resetPreview();
     source.value='';
+    loadingFile=button.disabled=!!file;
+    if (!file) return;
     try {
-      if (file.size>1_500_000) throw new Error('Use a CSV smaller than 1.5 MB per import.');
-      const contents=await file.text();
-      if (fileInput.files[0]===file) source.value=contents;
+      if (file.size>1_500_000) throw new Error('Use an Excel or CSV file of 1.5 MB or less.');
+      if (/\.xlsx$/i.test(file.name)) {
+        const encoded=await new Promise((resolve,reject)=>{
+          const reader=new FileReader();
+          reader.onload=()=>resolve(reader.result.split(',')[1]);
+          reader.onerror=()=>reject(new Error('Could not read the Excel file.'));
+          reader.readAsDataURL(file);
+        });
+        if (fileInput.files[0]===file) workbook=encoded;
+      } else if (/\.csv$/i.test(file.name)) {
+        const contents=await file.text();
+        if (fileInput.files[0]===file) source.value=contents;
+      } else throw new Error('Choose an .xlsx or .csv file.');
     } catch(error) {
-      form.querySelector('.form-error').textContent=error.message;
+      if (fileInput.files[0]===file) form.querySelector('.form-error').textContent=error.message;
+    } finally {
+      if (fileInput.files[0]===file) loadingFile=button.disabled=false;
     }
   });
 }

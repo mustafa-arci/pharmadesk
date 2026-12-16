@@ -151,6 +151,14 @@ dialog::backdrop {background:#1e142b83}
 .product-empty {padding:8px;font-size:12px;color:var(--muted)}
 .line-item.purchase-line {grid-template-columns:minmax(125px,1fr) 72px 60px 84px 116px 83px 30px}
 .purchase-terms {grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
+.sale-search {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px}
+.sale-search .btn {min-height:36px;white-space:nowrap}
+.sale-cart {display:grid;gap:7px}
+.sale-empty {padding:13px 8px;border:1px dashed var(--line);border-radius:7px;font-size:12px}
+.sale-line {grid-template-columns:minmax(90px,1fr) 70px 87px 30px}
+.sale-line .sale-medicine {align-self:center;min-width:0;overflow-wrap:anywhere}
+.sale-line .sale-line-amount {overflow-wrap:anywhere}
+.sale-sent {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--soft,#f8f5fd);font-size:12px}
 .transaction-basics {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:10px}
 .transaction-section {display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
 .transaction-section-head {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:7px}
@@ -238,6 +246,7 @@ dialog::backdrop {background:#1e142b83}
 @media (max-width:390px) {
   .page-heading {flex-direction:column}
   .line-item {grid-template-columns:minmax(90px,1fr) 59px 53px 24px;gap:4px}
+  .sale-search .btn {padding-inline:6px}
 }
 @media print {
   body > * {display:none!important}

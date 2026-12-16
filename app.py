@@ -20,6 +20,7 @@ import audit
 import branding
 import finance
 import pricing
+import product_spreadsheet
 import reports
 import returns
 import saas
@@ -987,34 +988,42 @@ def save_product(db, data):
 
 
 PRODUCT_IMPORT_LIMIT = 5000
-PRODUCT_IMPORT_REQUIRED = {"name","sku","category","unit","price"}
+PRODUCT_IMPORT_HEADER = ("name","sku","category","unit","price","reorder","batch","expiry","quantity","cost")
+PRODUCT_IMPORT_REQUIRED = set(PRODUCT_IMPORT_HEADER[:5])
 PRODUCT_IMPORT_BATCH = ("batch","expiry","quantity","cost")
-PRODUCT_IMPORT_COLUMNS = PRODUCT_IMPORT_REQUIRED | {"reorder",*PRODUCT_IMPORT_BATCH}
+PRODUCT_IMPORT_COLUMNS = set(PRODUCT_IMPORT_HEADER)
 
 
-def read_product_import(db, source):
-    if not isinstance(source,str) or not source.strip():
-        raise ValueError("Choose a CSV file or paste CSV text.")
-    reader = csv.reader(io.StringIO(source.removeprefix("\ufeff"),newline=""),strict=True)
+def read_product_import(db, source, workbook=None):
+    excel = workbook is not None
+    if excel:
+        rows = product_spreadsheet.read_rows(workbook,PRODUCT_IMPORT_LIMIT)
+    else:
+        if not isinstance(source,str) or not source.strip():
+            raise ValueError("Choose an Excel or CSV file, or paste CSV text.")
+        reader = csv.reader(io.StringIO(source.removeprefix("\ufeff"),newline=""),strict=True)
+        rows = ((reader.line_num,row) for row in reader)
     existing = {row["sku"].lower() for row in db.execute("SELECT sku FROM products")}
     seen = set()
     products = []
     issues = []
     count = 0
-    columns = [column.strip().lower() for column in next(reader,[])]
+    columns = [column.strip().lower() for column in next(rows,(0,[]))[1]]
     if len(columns) != len(set(columns)):
-        raise ValueError("The CSV contains duplicate column names.")
+        raise ValueError("The upload contains duplicate column names.")
     if missing := PRODUCT_IMPORT_REQUIRED - set(columns):
-        raise ValueError("Missing CSV columns: " + ", ".join(sorted(missing)) + ".")
+        raise ValueError("Missing upload columns: " + ", ".join(sorted(missing)) + ".")
     if extra := set(columns) - PRODUCT_IMPORT_COLUMNS:
-        raise ValueError("Unsupported CSV columns: " + ", ".join(sorted(extra)) + ".")
-    for row in reader:
+        raise ValueError("Unsupported upload columns: " + ", ".join(sorted(extra)) + ".")
+    for line_number,row in rows:
         if not any(value.strip() for value in row):
             continue
         count += 1
         if count > PRODUCT_IMPORT_LIMIT:
             raise ValueError(f"Import up to {PRODUCT_IMPORT_LIMIT:,} products per file.")
         try:
+            if excel:
+                row += [""] * (len(columns) - len(row))
             if len(row) != len(columns):
                 raise ValueError(f"Expected {len(columns)} fields.")
             entry = dict(zip(columns,(value.strip() for value in row)))
@@ -1039,9 +1048,9 @@ def read_product_import(db, source):
                 batch = (clean(entry,"batch"),expiry,money(entry["cost"]),integer(entry["quantity"]))
             products.append((fields,batch))
         except ValueError as error:
-            issues.append({"line":reader.line_num,"message":str(error)})
+            issues.append({"line":line_number,"message":str(error)})
     if not count:
-        raise ValueError("Add at least one product row below the CSV headers.")
+        raise ValueError("Add at least one product row below the column headers.")
     return products, issues
 
 
@@ -1050,7 +1059,7 @@ def import_products(db, data, actor=None):
     if mode not in ("preview","import"):
         raise ValueError("Choose preview or import.")
     try:
-        products, issues = read_product_import(db,data.get("csv"))
+        products, issues = read_product_import(db,data.get("csv"),data.get("xlsx"))
     except csv.Error as error:
         raise ValueError("The CSV could not be read. Check for mismatched quotes or overly long fields.") from error
     result = {
@@ -1761,6 +1770,15 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as error:
                         self.json({"error":str(error)},400)
             return
+        if path == "/pharmadesk-product-template.csv":
+            self.send((",".join(PRODUCT_IMPORT_HEADER)+"\r\n").encode(),
+                      "text/csv; charset=utf-8",filename="pharmadesk-product-template.csv")
+            return
+        if path == "/pharmadesk-product-template.xlsx":
+            filename = "pharmadesk-product-template.xlsx"
+            self.send((ROOT/"static"/filename).read_bytes(),
+                      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",filename=filename)
+            return
         assets = {
             "/":("index.html","text/html"),
             "/superadmin":("admin.html","text/html"),
@@ -1865,7 +1883,7 @@ class Handler(BaseHTTPRequestHandler):
                     if path == PRODUCT_IMPORT_ROUTE:
                         result, status = import_products(db,data,actor=user)
                         if status == 400:
-                            result["error"] = "Fix the CSV rows listed below and try again. No products were added."
+                            result["error"] = "Fix the rows listed below and try again. No products were added."
                         cookie = None
                     else:
                         identifier = action(db,data)
