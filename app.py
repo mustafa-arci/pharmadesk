@@ -18,6 +18,7 @@ import accounts
 import db as database
 import audit
 import branding
+import branches
 import controlled
 import finance
 import pricing
@@ -67,7 +68,7 @@ def ensure_schema(schema):
         _ready_schemas.add(schema)
 
 
-def build_schema(db):
+def build_schema(db, *, demo=True):
     """Create or upgrade the pharmacy tables in the connection's current schema (inside its transaction)."""
     ready = db.execute("SELECT to_regclass(current_schema()||'.settings') IS NOT NULL").fetchone()[0]
     if ready and db.execute("SELECT 1 FROM settings WHERE key=?",(SCHEMA_VERSION,)).fetchone():
@@ -187,7 +188,7 @@ def build_schema(db):
     branding.initialize(db)
     if not db.execute("SELECT 1 FROM settings WHERE key='initialized'").fetchone():
         db.execute("INSERT INTO settings VALUES ('initialized')")
-        if os.environ.get("PHARMACY_DEMO", "1") == "1":
+        if demo and os.environ.get("PHARMACY_DEMO", "1") == "1":
             seed(db)
     if not db.execute("SELECT 1 FROM settings WHERE key='batch_allocations'").fetchone():
         active_lines = records(db, """SELECT l.* FROM order_lines l JOIN orders o ON o.id=l.order_id
@@ -1401,7 +1402,7 @@ def read_product_import(db, source, workbook=None):
     return products, issues
 
 
-def import_products(db, data, actor=None):
+def import_products(db, data, actor=None, created_ids=None):
     mode = data.get("mode")
     if mode not in ("preview","import"):
         raise ValueError("Choose preview or import.")
@@ -1422,6 +1423,8 @@ def import_products(db, data, actor=None):
     for fields,batch,details in products:
         fields = with_barcode(db,categorize_product(db,fields))
         product_id = insert_product(db,fields)
+        if created_ids is not None:
+            created_ids.append(product_id)
         save_medicine_details(db,product_id,details)
         if batch:
             batch_id = db.execute("INSERT INTO batches(product_id,lot,expiry,cost,quantity) VALUES (?,?,?,?,?)",
@@ -1585,8 +1588,72 @@ def post_voucher(db, data):
     return identifier
 
 
-def pharmacy_export(db, slug):
+def create_branch(db, tenant, user, data):
+    name=clean(data,"name")
+    branch=branches.create(db,tenant,name,clean(data,"code").lower(),clean(data,"address",False),clean(data,"phone",False))
+    main=tenant["schema_name"]
+    profile=branding.get(db)
+    schema=branch["schema"]
+    db.execute(f'CREATE SCHEMA "{schema}"')
+    db.use_schema(schema)
+    build_schema(db,demo=False)
+    for table,columns in branches.CATALOGUE_COLUMNS.items():
+        branches.copy_rows(db,main,schema,table,columns)
+    branches.copy_staff(db,tenant,branch)
+    db.execute(f"""UPDATE pharmacy_profile SET name=?,address=?,phone=?,logo=(SELECT logo FROM "{main}".pharmacy_profile)
+                   WHERE id=1""",(profile["name"]+" · "+name,branch["address"],branch["phone"]))
+    branding.save_print_settings(db,profile["print_settings"])
+    audit.log(db,user,now(),"Created branch","branch",branch["id"],branch["code"],name)
+    db.use_schema(main)
+    audit.log(db,user,now(),"Created branch","branch",branch["id"],branch["code"],name)
+    return branches.public(branch)
+
+
+def sync_branch_catalogue(db, tenant, selected, table, identifiers, actor):
+    if not identifiers:
+        return
+    origin=selected["schema"]
+    for target in branches.directory(db,tenant):
+        schema=target["schema"]
+        if schema==origin:
+            continue
+        db.use_schema(schema)
+        if table=="products":
+            old={row["id"]:row["controlled"] for row in db.execute(
+                "SELECT id,controlled FROM products WHERE id=ANY(?)",(identifiers,))}
+            branches.copy_rows(db,origin,schema,"inventory_categories",branches.CATALOGUE_COLUMNS["inventory_categories"])
+        branches.copy_rows(db,origin,schema,table,branches.CATALOGUE_COLUMNS[table],identifiers)
+        if table=="products":
+            for row in db.execute("SELECT id,sku,controlled FROM products WHERE id=ANY(?)",(identifiers,)):
+                if row["controlled"] and not old.get(row["id"]):
+                    controlled.set_product_flag(db,row["id"],True)
+                    controlled.movement(db,controlled.SNAPSHOT,row["id"],"Opening count",row["sku"],actor,now())
+        mark_catalog_changed(db)
+    db.use_schema(origin)
+
+
+def branch_overview(db, choices, active):
+    result=[]
+    for branch in choices:
+        db.use_schema(branch["schema"])
+        totals=dict(db.execute("""SELECT COUNT(*) FILTER(WHERE status IN ('picking','ready')) pending,
+            COUNT(*) FILTER(WHERE status IN ('paid','credit') AND completed_at>=?) completed,
+            COALESCE(SUM(total) FILTER(WHERE status IN ('paid','credit') AND completed_at>=?),0) sales
+            FROM orders""",(today(),today())).fetchone())
+        quantity=db.execute("SELECT COALESCE(SUM(quantity),0) FROM batches").fetchone()[0]
+        balances=treasury.balances(db)
+        drawers=[item["balance"] for item in balances if item["kind"]=="cash"]
+        result.append(dict(branches.public(branch),**totals,stock_units=quantity,
+                           cash=sum(drawers) if drawers and None not in drawers else None,
+                           bank=sum(item["balance"] or 0 for item in balances if item["kind"]=="bank")))
+    db.use_schema(active["schema"])
+    return result
+
+
+def pharmacy_export(db, slug, branch=None):
     archive = {"format":"pharmadesk-pharmacy-data-v1","pharmacy":slug,"created":now(),"tables":{}}
+    if branch is not None:
+        archive["branch"] = branches.public(branch)
     catalog = records(db,"""SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=current_schema()
                             ORDER BY tablename""")
     for entry in catalog:
@@ -1966,6 +2033,14 @@ class Handler(BaseHTTPRequestHandler):
             db.use_schema(tenant["schema_name"])
         return tenant
 
+    def branch_context(self, db, tenant, user, query):
+        options=branches.available(db,tenant,user)
+        selected=branches.choose(options,parse_qs(query,keep_blank_values=True).get("branch",[None])[0])
+        if selected["id"]!=branches.MAIN:
+            ensure_schema(selected["schema"])
+            db.use_schema(selected["schema"])
+        return selected,options
+
     def client_ip(self):
         forwarded = self.headers.get("X-Forwarded-For","").split(",",1)[0].strip()
         return forwarded or self.headers.get("X-Real-IP","").strip() or self.client_address[0]
@@ -2005,6 +2080,10 @@ class Handler(BaseHTTPRequestHandler):
         group_id = staff_group_id(db,data,identifier)
         db.execute("UPDATE staff_users SET group_id=? WHERE id=?",(group_id,identifier))
         controlled.set_permission(db,identifier,data["role"],data)
+        if "branch_ids" in data and data["role"]!="admin":
+            branches.set_memberships(db,tenant,identifier,data["branch_ids"])
+        for branch in branches.directory(db,tenant)[1:]:
+            branches.copy_staff(db,tenant,branch,identifier)
         limit = tenant.get("max_users")
         if limit and db.execute("SELECT COUNT(*) FROM staff_users WHERE active=1").fetchone()[0] > limit:
             raise accounts.AccountError(f"Your {tenant['plan_name']} plan allows up to {limit} active staff accounts. "
@@ -2102,7 +2181,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/api/session","/api/state","/api/contact-ledger","/api/activity","/api/reports","/api/reports/pdf",
                     "/api/pharmacy-profile","/api/invoice-returns","/api/pharmacy-backup","/api/controlled-register",
-                    "/api/workspace-list","/api/workspace-catalog","/api/cash-closing"):
+                    "/api/workspace-list","/api/workspace-catalog","/api/cash-closing","/api/branches"):
             with database.connect(saas.PLATFORM) as db:
                 db.execute("BEGIN")
                 tenant = self.open_tenant(db,self.pharmacy_slug())
@@ -2122,100 +2201,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.json({"error":"Sign in to continue."},401)
                 elif subscription["state"] == "suspended":
                     self.json({"error":suspended_message(tenant),"subscription":subscription},403)
-                elif path == "/api/state":
-                    compact=parse_qs(url.query).get("workspace")==["1"]
-                    result = staff_state(db,user,tenant["modules"],compact=compact)
-                    result["pages"] = allowed_pages(tenant,result["pages"])
-                    result["modules"] = sorted(tenant["modules"])
-                    self.json(dict(result,subscription=subscription,pharmacy=pharmacy))
-                elif (missing := self.get_module_missing(db,tenant,path,url.query)):
-                    self.json({"error":str(missing)},403)
-                elif path == "/api/pharmacy-profile":
-                    self.json(branding.get(db))
-                elif path in ("/api/workspace-list","/api/workspace-catalog","/api/cash-closing"):
-                    params={key:values[0] for key,values in parse_qs(url.query).items()}
-                    try:
-                        if path=="/api/workspace-catalog":
-                            self.json(workspace_catalog(db,user,params.get("kind"),integer(params.get("after","0"),0)))
-                        elif path=="/api/cash-closing":
-                            require_modules(tenant,("finance",))
-                            group=accounts.staff_group(db,user["id"],user["role"])
-                            drawers=cash_closing_drawers(db,user,group)
-                            if not drawers and user["role"] not in ("cashier","admin"):
-                                raise accounts.AccountError("This page is unavailable for your role.",403)
-                            self.json({"drawers":drawers,"history":treasury.closing_history(db,drawers)})
-                        else:
-                            kind=params.get("kind")
-                            if kind not in ("orders","purchases","ledger"):
-                                raise ValueError("Choose a workspace list.")
-                            if kind in ("purchases","ledger"):
-                                require_modules(tenant,("purchases" if kind=="purchases" else "finance",))
-                                if user["role"]!="admin":
-                                    raise accounts.AccountError("This history is available to administrators.",403)
-                            if "id" in params:
-                                ids=[integer(params["id"])]
-                            else:
-                                before=integer(params["before"]) if "before" in params else 10_000_001
-                                ids=workspace_ids(db,user,kind,before,params.get("q","").lower().strip()[:250],params.get("status",""))
-                            result=staff_state(db,user,tenant["modules"],detail=(kind,ids[:WORKSPACE_PAGE]))
-                            self.json({"rows":result[kind],"next":ids[WORKSPACE_PAGE-1] if len(ids)>WORKSPACE_PAGE else None})
-                    except accounts.AccountError as error:
-                        self.json({"error":str(error)},error.status)
-                    except ValueError as error:
-                        self.json({"error":str(error)},400)
-                elif user["role"] != "admin":
-                    self.json({"error":"This page is only available to administrators."},403)
-                elif path == "/api/controlled-register":
-                    query=parse_qs(url.query)
-                    try:
-                        self.json(controlled.register(db,integer(query.get("before",[0])[0],0),integer(query.get("product",[0])[0],0)))
-                    except ValueError as error:
-                        self.json({"error":str(error)},400)
-                elif path == "/api/pharmacy-backup":
-                    db.execute("BEGIN IMMEDIATE")
-                    archive = pharmacy_export(db,tenant["slug"])
-                    audit.log(db,user,now(),"Exported pharmacy backup","backup",1,tenant["slug"],"")
-                    self.send(archive,"application/gzip",filename=f"pharmadesk-{tenant['slug']}-{today()}.json.gz")
-                elif path == "/api/activity":
-                    query = parse_qs(url.query)
-                    before = query.get("before",[None])[0]
-                    try:
-                        marker = integer(before) if before is not None else None
-                        self.json(audit.list_activity(db,marker,query.get("q",[""])[0][:150]))
-                    except ValueError as error:
-                        self.json({"error":str(error)},400)
-                elif path in ("/api/reports","/api/reports/pdf"):
-                    filters = {key:values[0] for key,values in parse_qs(url.query).items()}
-                    try:
-                        download = path.endswith("/pdf")
-                        report = reports.run(db,filters,today(),lambda:inventory_products(db),all_rows=download)
-                        if download:
-                            self.download_report(db,report,filters)
-                        else:
-                            self.json(report)
-                    except ValueError as error:
-                        self.json({"error":str(error)},400)
-                elif path == "/api/invoice-returns":
-                    query = parse_qs(url.query)
-                    try:
-                        kind = query.get("kind",[""])[0]
-                        identifier = integer(query.get("id",[""])[0])
-                        lines = returns.entries(db,kind,identifier,today())
-                        balance = returns.invoice_balance(db,kind,identifier)
-                        self.json(dict(returns.history(db,kind,identifier),lines=lines,
-                                       invoice=invoice_reference(db,kind,identifier),balance=dict(balance)))
-                    except ValueError as error:
-                        self.json({"error":str(error)},400)
                 else:
                     try:
-                        identifier = integer(parse_qs(url.query).get("id",[""])[0])
-                        contact = db.execute("SELECT * FROM contacts WHERE id=?",(identifier,)).fetchone()
-                        if contact:
-                            self.json(finance.contact_ledger(db,contact))
-                        else:
-                            self.json({"error":"Contact not found."},404)
-                    except ValueError as error:
-                        self.json({"error":str(error)},400)
+                        selected,choices=self.branch_context(db,tenant,user,url.query)
+                    except accounts.AccountError as error:
+                        self.json({"error":str(error),"branch_unavailable":True},error.status)
+                        return
+                    self.tenant_read(db,path,url.query,tenant,user,selected,choices,pharmacy)
             return
         if path == "/pharmadesk-receiving-template.csv":
             filename="pharmadesk-receiving-template.csv"
@@ -2248,6 +2240,119 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.json({"error":"Page not found."},404)
 
+    def tenant_read(self, db, path, query_string, tenant, user, selected, choices, pharmacy):
+        if path == "/api/state":
+            compact=parse_qs(query_string).get("workspace")==["1"]
+            result=staff_state(db,user,tenant["modules"],compact=compact)
+            result["pages"]=allowed_pages(tenant,result["pages"])
+            if selected["id"]!=branches.MAIN:
+                result["pages"]=[page for page in result["pages"] if page!="users"]
+            elif user["role"]=="admin":
+                assigned={person["id"]:[] for person in result["users"]}
+                for row in db.execute("SELECT staff_id,branch_id FROM platform.branch_memberships WHERE tenant_id=?",(tenant["id"],)):
+                    if row["staff_id"] in assigned:
+                        assigned[row["staff_id"]].append(row["branch_id"])
+                for person in result["users"]:
+                    person["branch_ids"]=assigned[person["id"]] or [branches.MAIN]
+            result["modules"]=sorted(tenant["modules"])
+            self.json(dict(result,subscription=tenant["subscription"],pharmacy=pharmacy,branch=branches.public(selected),
+                           branches=[branches.public(branch) for branch in choices]))
+        elif path == "/api/branches":
+            if user["role"]!="admin":
+                self.json({"error":"This page is only available to administrators."},403)
+            else:
+                self.json({"branches":branch_overview(db,choices,selected)})
+        elif (missing := self.get_module_missing(db,tenant,path,query_string)):
+            self.json({"error":str(missing)},403)
+        elif path == "/api/pharmacy-profile":
+            self.json(branding.get(db))
+        elif path in ("/api/workspace-list","/api/workspace-catalog","/api/cash-closing"):
+            params={key:values[0] for key,values in parse_qs(query_string).items()}
+            try:
+                if path=="/api/workspace-catalog":
+                    self.json(workspace_catalog(db,user,params.get("kind"),integer(params.get("after","0"),0)))
+                elif path=="/api/cash-closing":
+                    require_modules(tenant,("finance",))
+                    group=accounts.staff_group(db,user["id"],user["role"])
+                    drawers=cash_closing_drawers(db,user,group)
+                    if not drawers and user["role"] not in ("cashier","admin"):
+                        raise accounts.AccountError("This page is unavailable for your role.",403)
+                    self.json({"drawers":drawers,"history":treasury.closing_history(db,drawers)})
+                else:
+                    kind=params.get("kind")
+                    if kind not in ("orders","purchases","ledger"):
+                        raise ValueError("Choose a workspace list.")
+                    if kind in ("purchases","ledger"):
+                        require_modules(tenant,("purchases" if kind=="purchases" else "finance",))
+                        if user["role"]!="admin":
+                            raise accounts.AccountError("This history is available to administrators.",403)
+                    if "id" in params:
+                        ids=[integer(params["id"])]
+                    else:
+                        before=integer(params["before"]) if "before" in params else 10_000_001
+                        ids=workspace_ids(db,user,kind,before,params.get("q","").lower().strip()[:250],params.get("status",""))
+                    result=staff_state(db,user,tenant["modules"],detail=(kind,ids[:WORKSPACE_PAGE]))
+                    self.json({"rows":result[kind],"next":ids[WORKSPACE_PAGE-1] if len(ids)>WORKSPACE_PAGE else None})
+            except accounts.AccountError as error:
+                self.json({"error":str(error)},error.status)
+            except ValueError as error:
+                self.json({"error":str(error)},400)
+        elif user["role"] != "admin":
+            self.json({"error":"This page is only available to administrators."},403)
+        elif path == "/api/controlled-register":
+            query=parse_qs(query_string)
+            try:
+                self.json(controlled.register(db,integer(query.get("before",[0])[0],0),integer(query.get("product",[0])[0],0)))
+            except ValueError as error:
+                self.json({"error":str(error)},400)
+        elif path == "/api/pharmacy-backup":
+            db.use_schema(tenant["schema_name"])
+            db.execute("BEGIN IMMEDIATE")
+            db.use_schema(selected["schema"])
+            archive = pharmacy_export(db,tenant["slug"],selected)
+            audit.log(db,user,now(),"Exported pharmacy backup","backup",1,tenant["slug"],"")
+            self.send(archive,"application/gzip",filename=f"pharmadesk-{tenant['slug']}-{selected['code']}-{today()}.json.gz")
+        elif path == "/api/activity":
+            query = parse_qs(query_string)
+            before = query.get("before",[None])[0]
+            try:
+                marker = integer(before) if before is not None else None
+                self.json(audit.list_activity(db,marker,query.get("q",[""])[0][:150]))
+            except ValueError as error:
+                self.json({"error":str(error)},400)
+        elif path in ("/api/reports","/api/reports/pdf"):
+            filters = {key:values[0] for key,values in parse_qs(query_string).items()}
+            try:
+                download = path.endswith("/pdf")
+                report = reports.run(db,filters,today(),lambda:inventory_products(db),all_rows=download)
+                if download:
+                    self.download_report(db,report,filters)
+                else:
+                    self.json(report)
+            except ValueError as error:
+                self.json({"error":str(error)},400)
+        elif path == "/api/invoice-returns":
+            query = parse_qs(query_string)
+            try:
+                kind = query.get("kind",[""])[0]
+                identifier = integer(query.get("id",[""])[0])
+                lines = returns.entries(db,kind,identifier,today())
+                balance = returns.invoice_balance(db,kind,identifier)
+                self.json(dict(returns.history(db,kind,identifier),lines=lines,
+                               invoice=invoice_reference(db,kind,identifier),balance=dict(balance)))
+            except ValueError as error:
+                self.json({"error":str(error)},400)
+        else:
+            try:
+                identifier = integer(parse_qs(query_string).get("id",[""])[0])
+                contact = db.execute("SELECT * FROM contacts WHERE id=?",(identifier,)).fetchone()
+                if contact:
+                    self.json(finance.contact_ledger(db,contact))
+                else:
+                    self.json({"error":"Contact not found."},404)
+            except ValueError as error:
+                self.json({"error":str(error)},400)
+
     def download_report(self, db, report, filters):
         try:
             import report_pdf
@@ -2263,9 +2368,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send(pdf,"application/pdf",filename=filename)
 
     def do_POST(self):
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         action = ACTIONS.get(path)
-        if action is None and path not in ACCOUNT_ROUTES and path not in (PRODUCT_IMPORT_ROUTE,"/api/bulk-receive") and path not in PLATFORM_POSTS:
+        if action is None and path not in ACCOUNT_ROUTES and path not in (PRODUCT_IMPORT_ROUTE,"/api/bulk-receive","/api/branches") and path not in PLATFORM_POSTS:
             self.json({"error":"Page not found."},404)
             return
         if self.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -2306,6 +2412,17 @@ class Handler(BaseHTTPRequestHandler):
                         raise accounts.AccountError("Sign in to continue.",401)
                     if tenant["subscription"]["locked"]:
                         raise accounts.AccountError(LOCKED_MESSAGE,402)
+                    selected,_=self.branch_context(db,tenant,user,url.query)
+                    if path=="/api/branches":
+                        if user["role"]!="admin":
+                            raise accounts.AccountError("Only administrators can add branches.",403)
+                        db.use_schema(tenant["schema_name"])
+                        branch=create_branch(db,tenant,user,data)
+                        db.commit()
+                        self.json(branch,201)
+                        return
+                    if path=="/api/staff-groups" and selected["id"]!=branches.MAIN:
+                        raise accounts.AccountError("Manage staff groups from Main branch.",403)
                     require_modules(tenant,post_modules(path,data))
                     if not can_update(db,path,data,user["role"]):
                         raise accounts.AccountError("Your role does not have permission for this action.",403)
@@ -2355,15 +2472,23 @@ class Handler(BaseHTTPRequestHandler):
                             result["error"]="The receipt has row errors. Review the file again before posting."
                             status=400
                     elif path == PRODUCT_IMPORT_ROUTE:
-                        result, status = import_products(db,data,actor=user)
+                        created_ids=[]
+                        result, status = import_products(db,data,actor=user,created_ids=created_ids)
                         if status == 400:
                             result["error"] = "Fix the rows listed below and try again. No products were added."
                         if status==200 and data.get("mode")=="import":
                             mark_catalog_changed(db)
+                            sync_branch_catalogue(db,tenant,selected,"products",created_ids,user)
                         cookie = None
                     else:
                         identifier = action(db,data)
                         audit_change(db,user,path,identifier,data)
+                        shared={"/api/products":"products","/api/contacts":"contacts","/api/inventory-categories":"inventory_categories"}.get(path)
+                        if shared:
+                            sync_branch_catalogue(db,tenant,selected,shared,[identifier],user)
+                        if path=="/api/staff-groups":
+                            for branch in branches.directory(db,tenant)[1:]:
+                                branches.copy_staff(db,tenant,branch)
                         if path in ("/api/orders","/api/products","/api/purchases","/api/adjustments","/api/invoice-returns",
                                     "/api/staff-groups") or (path=="/api/order-status" and data.get("action")!="ready"):
                             mark_catalog_changed(db)

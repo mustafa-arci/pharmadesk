@@ -153,9 +153,26 @@ function pageFromHash() {
   return data.pages.includes(next) ? next : data.pages[0];
 }
 
+let requestedBranch=new URLSearchParams(location.search).get('branch');
+
+function branchApi(path) {
+  if (requestedBranch===null) return path;
+  const url=new URL(path,location.origin);
+  url.searchParams.set('branch',requestedBranch);
+  return url.pathname+url.search;
+}
+
+function chooseBranch(branch) {
+  if (requestInProgress||printPreparing||String(branch)===String(data?.branch?.id)) return;
+  const url=new URL(location.href);
+  url.searchParams.set('branch',branch);
+  url.hash='#dashboard';
+  location.assign(url);
+}
+
 async function refresh() {
   const sequence = ++stateSequence;
-  const response = await fetch('/api/state?workspace=1');
+  const response = await fetch(branchApi('/api/state?workspace=1'));
   if (sequence !== stateSequence) return;
   if (response.status===401) {
     await loadSession();
@@ -164,6 +181,13 @@ async function refresh() {
   if (response.status===403) {
     const problem = await response.json();
     if (problem.subscription) { renderSuspended(problem); return; }
+    if (problem.branch_unavailable&&requestedBranch!==null) {
+      requestedBranch=null;
+      const url=new URL(location.href);
+      url.searchParams.delete('branch');
+      history.replaceState(null,'',url);
+      return refresh();
+    }
   }
   if (!response.ok) throw new Error('Could not load pharmacy data.');
   const next = await response.json();
@@ -173,6 +197,7 @@ async function refresh() {
     historyList=null;
   }
   data = next;
+  if (data.branch) requestedBranch=String(data.branch.id);
   for (const records of Object.values(openedRecords)) records.clear();
   attachCatalog();
   if (data.pharmacy) knownPharmacy = data.pharmacy;
@@ -191,7 +216,7 @@ let historyRequest=0;
 const openedRecords={orders:new Map(),purchases:new Map()};
 
 function catalogueKey() {
-  return data&&[data.pharmacy?.slug,data.user.id,data.user.role,data.today,data.catalog_revision,
+  return data&&[data.pharmacy?.slug,data.branch?.id,data.user.id,data.user.role,data.today,data.catalog_revision,
     (data.sale_price_bases||[]).map(basis=>basis.key).join(',')].join('/');
 }
 
@@ -202,7 +227,7 @@ function attachCatalog() {
 }
 
 async function workspaceGet(path,query={}) {
-  const response=await fetch(`/api/${path}?`+new URLSearchParams(query));
+  const response=await fetch(branchApi(`/api/${path}?`+new URLSearchParams(query)));
   const result=await response.json();
   if (!response.ok) throw new Error(result.error||'Could not load this workspace data.');
   return result;
@@ -295,7 +320,7 @@ async function fetchWorkspaceRecord(kind,id,open) {
   try {
     const result=await workspaceGet('workspace-list',{kind,id});
     const record=result.rows[0];
-    if (data?.pharmacy?.slug!==owner.pharmacy?.slug||data?.user.id!==owner.user.id) return;
+    if (data?.pharmacy?.slug!==owner.pharmacy?.slug||data?.branch?.id!==owner.branch?.id||data?.user.id!==owner.user.id) return;
     if (current?!current.isConnected||!dialog.open:dialog.open) return;
     if (!record) return toast('This document is unavailable.');
     openedRecords[kind].set(id,record);
@@ -304,7 +329,7 @@ async function fetchWorkspaceRecord(kind,id,open) {
 }
 
 async function post(path,payload={}) {
-  const response = await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const response = await fetch(branchApi('/api/'+path),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   const result = await response.json();
   if (!response.ok) {
     const error = new Error(result.error);
@@ -415,6 +440,7 @@ function renderAuth(setup=false, setupCode=false) {
       const fields = formData(form);
       await post(setup?'setup':'login',fields);
       if (fields.pharmacy) { try { localStorage.setItem('pharmadesk-pharmacy',fields.pharmacy.trim().toLowerCase()); } catch {} }
+      requestedBranch=null;
       if (location.search) history.replaceState(null,'',location.pathname+location.hash);
       await refresh();
       main.focus();
@@ -493,7 +519,11 @@ function renderNav() {
     ${navigation.map(([title,items])=>group(title,items)).join('')}
     <div class="sidebar-bottom"><div class="store-mark">${icon('store',18)}</div><div><strong>${esc(data.pharmacy_name)}</strong><small>Retail pharmacy · PKR</small></div></div>`;
   const label=nav.find(item=>item[0]===page)[1];
-  document.querySelector('#topbar').innerHTML = `<div class="breadcrumbs"><button class="icon-btn mobile-menu" ${action('menu')} aria-label="Toggle navigation" aria-expanded="${document.body.classList.contains('nav-open')}">${icon('menu')}</button><span class="crumb-root">Workspace</span>${icon('chevron',14)}<strong>${label}</strong></div><div class="top-right"><button class="quick-find-button" ${action('quick-find')} aria-label="Quick find" aria-keyshortcuts="Control+K Meta+K">${icon('search',16)}<span>Quick find</span><kbd>Ctrl K</kbd></button><button class="icon-btn shortcut-help" ${action('keyboard-help')} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button><span class="date-chip">${icon('calendar',16)}${dateLabel(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span>${themeButton()}<span class="top-divider"></span><button class="account-button" ${action('account')} aria-label="My account"><span class="avatar">${esc(initials)}</span><span class="account-summary"><strong>${esc(data.user.name)}</strong><small>${esc(data.roles[data.user.role])}</small></span>${icon('down',14)}</button></div>`;
+  const branchControl=data.branches?.length>1?
+    `<label class="branch-picker"><span class="sr-only">Active branch</span><select id="branch-picker" aria-label="Active branch">
+      ${data.branches.map(branch=>option(branch.id,branch.name,branch.id===data.branch.id)).join('')}</select></label>`:
+    data.branch?.id?`<span class="active-branch">${esc(data.branch.name)}</span>`:'';
+  document.querySelector('#topbar').innerHTML = `<div class="breadcrumbs"><button class="icon-btn mobile-menu" ${action('menu')} aria-label="Toggle navigation" aria-expanded="${document.body.classList.contains('nav-open')}">${icon('menu')}</button><span class="crumb-root">Workspace</span>${icon('chevron',14)}<strong>${label}</strong>${branchControl}</div><div class="top-right"><button class="quick-find-button" ${action('quick-find')} aria-label="Quick find" aria-keyshortcuts="Control+K Meta+K">${icon('search',16)}<span>Quick find</span><kbd>Ctrl K</kbd></button><button class="icon-btn shortcut-help" ${action('keyboard-help')} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button><span class="date-chip">${icon('calendar',16)}${dateLabel(data.today,{weekday:'short',day:'numeric',month:'short',year:'numeric'})}</span>${themeButton()}<span class="top-divider"></span><button class="account-button" ${action('account')} aria-label="My account"><span class="avatar">${esc(initials)}</span><span class="account-summary"><strong>${esc(data.user.name)}</strong><small>${esc(data.roles[data.user.role])}</small></span>${icon('down',14)}</button></div>`;
   function group(title,items) {
     const visible=items.filter(([route])=>data.pages.includes(route));
     return visible.length?`<div class="nav-group"><div class="nav-label">${title}</div>${visible.map(link).join('')}</div>`:'';
@@ -561,6 +591,7 @@ function dashboard() {
   if (!canCreateSale()) shortcuts.push(['Open sales list','receipt','go-sales']);
   if (isStockroom()) shortcuts.push(['Inventory dashboard','stack','go-inventory-dashboard'],['Browse inventory','box','go-inventory']);
   if (role==='cashier') shortcuts.push(['Paid orders','check','sales-completed']);
+  if (isAdmin()) shortcuts.push(['Branches','store','branch-overview']);
   if (data.can_close_cash&&has('finance')) shortcuts.push(['Close cash shift','wallet','cash-closing']);
   if (data.voucher_templates?.length) shortcuts.push(['Post cash voucher','wallet','post-voucher']);
   const recent=[...data.orders].filter(order=>order.completed_at).sort((a,b)=>b.completed_at.localeCompare(a.completed_at) || b.id-a.id);
@@ -928,7 +959,7 @@ async function loadActivity(before) {
   const query=new URLSearchParams({q:main.querySelector('#activity-search').value.trim()});
   if (before) query.set('before',before);
   try {
-    const response=await fetch('/api/activity?'+query);
+    const response=await fetch(branchApi('/api/activity?'+query));
     const result=await response.json();
     if (!container.isConnected || sequence!==activitySequence) return;
     if (response.status===401) {await loadSession();return;}
@@ -1128,7 +1159,7 @@ async function loadReport(offset=0) {
   download.disabled=true;
   target.setAttribute('aria-busy','true');
   try {
-    const response=await fetch('/api/reports?'+params);
+    const response=await fetch(branchApi('/api/reports?'+params));
     const result=await response.json();
     if (!target.isConnected||sequence!==reportSequence) return;
     if (response.status===401) {await loadSession();return;}
@@ -1154,7 +1185,7 @@ async function downloadReport() {
   if (!filters || !button || button.disabled) return;
   button.disabled=true;
   try {
-    const response=await fetch('/api/reports/pdf?'+filters);
+    const response=await fetch(branchApi('/api/reports/pdf?'+filters));
     if (response.status===401) {await loadSession();return;}
     if (!response.ok) {
       const details=await response.json().catch(()=>null);
@@ -1413,7 +1444,8 @@ function setupProductPicker(lines,products,lookup,choose) {
 const saleDraftFields=['customer_id','slip_type','price_basis','sale_channel','discount'];
 const saleDraftMemory=new Map();
 function draftStorageKey(exchange) {
-  return `pharmadesk-sale:${data.pharmacy?.slug}:${data.user.id}:${exchange?.id||'counter'}`;
+  return data.branch?.id?`pharmadesk-sale:${data.pharmacy?.slug}:branch-${data.branch.id}:${data.user.id}:${exchange?.id||'counter'}`:
+    `pharmadesk-sale:${data.pharmacy?.slug}:${data.user.id}:${exchange?.id||'counter'}`;
 }
 function readSaleDraft(key) {
   try { return saleDraftMemory.get(key)||JSON.parse(sessionStorage.getItem(key)||'null'); }
@@ -2129,7 +2161,7 @@ async function showInvoiceReturns(kind,id) {
   modal(title,'Returns against the original invoice.','<p>Loading returns…</p>',null,'',true);
   const loading=dialog.querySelector('.modal-body');
   try {
-    const response=await fetch('/api/invoice-returns?'+new URLSearchParams({kind,id}));
+    const response=await fetch(branchApi('/api/invoice-returns?'+new URLSearchParams({kind,id})));
     const result=await response.json();
     if (!loading.isConnected || !dialog.open) return;
     if (response.status===401) {await loadSession();return;}
@@ -2606,7 +2638,7 @@ async function showContactLedger(id) {
   modal(title,esc(contact.name),'<p>Loading account activity…</p>',null,'',true);
   const loading = dialog.querySelector('.modal-body');
   try {
-    const response = await fetch('/api/contact-ledger?id='+id);
+    const response = await fetch(branchApi('/api/contact-ledger?id='+id));
     const result = await response.json();
     if (!loading.isConnected || !dialog.open) return;
     if (response.status===401) {await loadSession();return;}
@@ -2858,11 +2890,15 @@ function userForm(id) {
     <label>Role<select name="role" ${own?'disabled':''}>${Object.entries(data.roles).map(([key,label])=>option(key,label,key===(user?.role||'sales'))).join('')}</select></label>
     <label>Staff group<select name="group_id"></select></label>
     ${user?`<label>Account status<select name="active" ${own?'disabled':''}>${option('yes','Active',user.active)}${option('no','Inactive',!user.active)}</select></label>`:''}</div>
+    <fieldset id="staff-branch-access"><legend>Branch access</legend>
+      ${(data.branches||[]).map(branch=>`<label class="return-restock"><input type="checkbox" name="branch_ids" value="${branch.id}"
+        ${(user?.branch_ids||[0]).includes(branch.id)?'checked':''}> ${esc(branch.name)}</label>`).join('')}</fieldset>
     <label class="return-restock controlled-option" id="pharmacist-permission"><input type="checkbox" name="can_approve_controlled" ${user?.can_approve_controlled?'checked':''}> Authorize this pharmacist to approve controlled-medicine orders</label>
     ${own?'':textField('password',user?'New password (optional)':'Password','','type="password" minlength="10" maxlength="128" autocomplete="new-password" '+(user?'':'required'))}
     <small class="form-help">${own?'Use My account to change your password.':user?'Leave the password blank to keep the current one.':'Use at least 10 characters. Share the password privately with the staff member.'}</small>`,form=>{
       const fields = formData(form);
-      submit('users',{...fields,id,role:own?user.role:fields.role,active:own || fields.active!=='no',can_approve_controlled:!form.elements.can_approve_controlled.disabled&&form.elements.can_approve_controlled.checked},
+      const branch_ids=new FormData(form).getAll('branch_ids').map(Number);
+      submit('users',{...fields,id,role:own?user.role:fields.role,branch_ids,active:own || fields.active!=='no',can_approve_controlled:!form.elements.can_approve_controlled.disabled&&form.elements.can_approve_controlled.checked},
         user?'Staff account updated.':'Staff account added.');
     });
   const form=dialog.querySelector('form');
@@ -2877,6 +2913,8 @@ function userForm(id) {
     const disabled=!['admin','sales'].includes(role);
     form.elements.can_approve_controlled.disabled=disabled;
     form.querySelector('#pharmacist-permission').hidden=disabled;
+    const branch=form.querySelector('#staff-branch-access');
+    branch.hidden=branch.disabled=role==='admin';
   }
   updateGroupOptions(user?.group_id);
   updateApprovalOption();
@@ -2956,7 +2994,7 @@ function passwordDialog() {
 }
 
 async function fetchPharmacyProfile() {
-  const response=await fetch('/api/pharmacy-profile');
+  const response=await fetch(branchApi('/api/pharmacy-profile'));
   if (response.status===401) {
     await loadSession();
     return null;
@@ -2966,13 +3004,14 @@ async function fetchPharmacyProfile() {
 }
 
 function pharmacySettings() {
-  return heading('Pharmacy settings','Manage printing, inventory alerts, and backups.')+
+  return heading('Pharmacy settings','Manage branches, printing, inventory alerts, and backups.',
+    btn('Branches','store',action('branch-overview')))+
     `<section class="panel" id="pharmacy-profile" aria-live="polite"><p class="empty">Loading pharmacy details…</p></section>
     <section class="panel"><div class="list-toolbar"><div><h2>Expiry alerts</h2><p class="form-help">Warn ${data.expiry_alert_days??60} days before expiry.</p></div>
     ${btn('Edit alerts','edit',action('expiry-alert-settings'))}</div></section>
     <section class="panel"><div class="list-toolbar"><div><h2>Pharmacy data backup</h2><p class="form-help">${data.last_backup?
       `Last exported ${dateTime(data.last_backup)}.`:'Export a copy of your pharmacy records as part of closing.'}</p></div>
-    <div class="heading-actions"><a class="btn secondary" href="/api/pharmacy-backup" download>Download backup</a>
+    <div class="heading-actions"><a class="btn secondary" href="${esc(branchApi('/api/pharmacy-backup'))}" download>Download backup</a>
     ${btn('Restore process',null,action('backup-restore-help'))}</div></div></section>`;
 }
 
@@ -3260,6 +3299,35 @@ function editPharmacyProfile() {
   });
 }
 
+async function branchOverview() {
+  if (!isAdmin()) return;
+  modal('Branches','Review today’s activity by location. Stock and balances are tracked separately.',
+    '<p id="branch-overview-loading" role="status">Loading branches…</p>',null,'',true);
+  const loading=dialog.querySelector('#branch-overview-loading');
+  try {
+    const result=await workspaceGet('branches');
+    if (!dialog.open||!loading.isConnected) return;
+    modal('Branches','Review today’s activity by location. Stock and balances are tracked separately.',`
+      <div class="inner-table">${table(['Branch','Open sales','Completed today','Sales today','Stock units','Cash','Bank',''],
+        result.branches.map(branch=>`<tr><td class="primary-cell">${esc(branch.name)}
+          <small class="cell-sub">${esc(branch.code)}${branch.address?' · '+esc(branch.address):''}</small></td>
+          <td>${fmt.format(branch.pending)}</td><td>${fmt.format(branch.completed)}</td><td>${cash(branch.sales)}</td><td>${fmt.format(branch.stock_units)}</td>
+          <td>${branch.cash===null?'Opening cash needed':cash(branch.cash)}</td><td>${cash(branch.bank)}</td>
+          <td>${branch.id===data.branch.id?'Active':btn('Open branch',null,action('switch-branch',branch.id),'small')}</td></tr>`).join(''))}</div>
+      ${btn('Add branch','plus',action('new-branch'),'primary')}`,null,'',true);
+  } catch(error) { if (loading.isConnected) loading.textContent=error.message; }
+}
+
+function branchForm() {
+  if (!isAdmin()) return;
+  modal('Add branch','The new location starts with the shared catalogue and its own stock, sales, and cash balances.',`
+    ${textField('name','Branch name','','required maxlength="100"')}
+    ${textField('code','Branch code','','required minlength="2" maxlength="20" pattern="[A-Za-z0-9][A-Za-z0-9\\-]{1,19}"')}
+    ${textField('address','Branch address','','maxlength="250"')}
+    ${textField('phone','Branch phone','','type="tel" maxlength="60"')}`,
+    form=>submit('branches',formData(form),'Branch created.',branchOverview),'Create branch');
+}
+
 async function cashClosing() {
   if (!data.can_close_cash||!has('finance')) return;
   const stillOpen=dialog.open?dialog.querySelector('form'):null;
@@ -3392,7 +3460,7 @@ function controlledRegister() {
     const request=++sequence;
     output.textContent='Loading register…';
     try {
-      const response=await fetch('/api/controlled-register?'+new URLSearchParams({before,product:select.value}));
+      const response=await fetch(branchApi('/api/controlled-register?'+new URLSearchParams({before,product:select.value})));
       const result=await response.json();
       if (!response.ok) throw new Error(result.error||'Could not load the register.');
       if (!output.isConnected||sequence!==request) return;
@@ -3417,6 +3485,7 @@ function controlledRegister() {
 }
 
 const actions = {
+  'branch-overview':branchOverview,'new-branch':branchForm,'switch-branch':chooseBranch,
   'cash-closing':cashClosing,'bulk-receive':bulkReceive,'backup-restore-help':backupRestoreHelp,
   'controlled-approval':reviewControlledOrder,'controlled-register':controlledRegister,'refresh-order-details':async id=>{
     const trigger=dialog.querySelector('[data-action="refresh-order-details"]');
@@ -3607,6 +3676,7 @@ document.addEventListener('keydown',event=>{
   listKeyboard(event);
 });
 document.addEventListener('change',event=>{
+  if (event.target.id==='branch-picker') chooseBranch(event.target.value);
   const reportForm=event.target.closest('#report-form');
   if (reportForm && event.target.name==='preset' && event.target.value!=='custom') {
     for (const [name,value] of Object.entries(reportDates(event.target.value))) reportForm.elements[name].value=value;

@@ -744,3 +744,9 @@ dialog:has(.print-editor-form) .modal-head,.print-editor-form .modal-footer {fle
 }
 
 #sale-draft-tools[hidden] {display:none}
+
+.branch-picker {min-width:0}
+.branch-picker select {max-width:min(26vw,160px);padding:4px 5px;font-size:inherit}
+.active-branch {color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#staff-branch-access {margin:0;border:1px solid var(--line);border-radius:7px}
+#staff-branch-access label {margin:3px 8px 3px 0}

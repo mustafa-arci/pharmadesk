@@ -18,7 +18,7 @@ WRITE_LOCK = "SELECT pg_advisory_xact_lock(727274, hashtext(current_schema()))"
 # Schema holding the citext extension (detected at startup). It never holds tables, so a pharmacy's
 # search path ("<its schema>", "<this schema>") can only ever resolve to its own tables.
 EXTENSION_SCHEMA = "ext"
-SCHEMA_NAME = re.compile(r"(public|platform|t_[0-9]+)")
+SCHEMA_NAME = re.compile(r"(public|platform|[tb]_[0-9]+)")
 CURRENT_TIMESTAMP_TEXT = "to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')"
 
 

@@ -13,6 +13,7 @@ import time
 from datetime import date, timedelta
 
 import accounts
+import branches
 import db as database
 
 PLATFORM = "platform"
@@ -123,6 +124,7 @@ def initialize():
             tenant_id INTEGER REFERENCES platform.tenants(id), action TEXT NOT NULL,
             detail TEXT NOT NULL DEFAULT '', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         """)
+        branches.initialize(db)
         for key, value in DEFAULT_SETTINGS.items():
             db.execute("INSERT OR IGNORE INTO platform.settings VALUES (?,?)", (key, value))
         db.execute("ALTER TABLE platform.plans ADD COLUMN IF NOT EXISTS modules TEXT")
